@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>酒馆小手机 · 0.4.1 本地预览</title>
+    <link rel="stylesheet" href="style.css" />
+    <style>
+      body {
+        min-height: 100vh;
+        margin: 0;
+        overflow-x: hidden;
+        color: #f5f7fb;
+        background:
+          radial-gradient(circle at 12% 18%, rgba(57, 137, 255, 0.2), transparent 34%),
+          radial-gradient(circle at 88% 82%, rgba(133, 91, 255, 0.16), transparent 32%),
+          #090b10;
+        font-family: "Microsoft YaHei", system-ui, sans-serif;
+      }
+
+      .preview-copy {
+        width: min(760px, calc(100% - 48px));
+        margin: 0 auto;
+        padding: 12vh 0 18vh;
+      }
+
+      .preview-copy span {
+        color: #58a7ff;
+        font-size: 12px;
+        font-weight: 700;
+        letter-spacing: 0.16em;
+      }
+
+      .preview-copy h1 {
+        margin: 10px 0;
+        color: #fff;
+        font-size: clamp(34px, 8vw, 66px);
+      }
+
+      .preview-copy p {
+        max-width: 56ch;
+        color: #a9b1bf;
+        line-height: 1.8;
+      }
+
+      .preview-copy ol {
+        max-width: 58ch;
+        margin: 28px 0 0;
+        padding: 20px 20px 20px 42px;
+        border: 1px solid rgba(255, 255, 255, 0.08);
+        border-radius: 18px;
+        color: #c6ccd7;
+        background: rgba(255, 255, 255, 0.035);
+        line-height: 1.8;
+      }
+
+      .preview-copy strong {
+        color: #fff;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="preview-copy">
+      <span>LOCAL PREVIEW · 0.4.1</span>
+      <h1>酒馆小手机</h1>
+      <p>
+        这是不连接 SillyTavern 和真实 API 的交互预览。你可以安全体验新版通讯、小总结、相册、外观、预设和接口页面。
+      </p>
+      <ol>
+        <li>点击右下角的<strong>手机按钮</strong>。</li>
+        <li>进入<strong>通讯</strong>，可选择立即让手机 AI 回应，或只保存到下一轮正文。</li>
+        <li>进入<strong>关于</strong>，查看接口、正则、预设、生图世界书和上下文设置。</li>
+        <li>Cursor 保存修改后，回到本页按 <strong>Ctrl + R</strong> 刷新即可。</li>
+      </ol>
+    </main>
+    <script src="index.js"></script>
+  </body>
+</html>

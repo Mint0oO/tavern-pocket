@@ -1,0 +1,4265 @@
+(() => {
+  'use strict';
+
+  const MODULE_ID = 'tavern_pocket';
+  const CHAT_STATE_KEY = 'tavern_pocket_state';
+  const ROOT_ID = 'tavern-pocket-root';
+  const PROMPT_KEY = 'tavern_pocket_pending_events';
+  const VERSION = '0.4.1';
+  const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
+
+  const clone = (value) => {
+    if (typeof structuredClone === 'function') return structuredClone(value);
+    return JSON.parse(JSON.stringify(value));
+  };
+
+  const DEFAULT_RULES = [
+    {
+      id: 'presence-rule',
+      name: '面对面通讯规则',
+      enabled: true,
+      content:
+        '如果角色正在与 user 面对面交流，通常不要再给 user 发送即时通讯消息；但允许发布与当前活动有关的动态、照片或稍后才送达的信息。',
+    },
+    {
+      id: 'knowledge-rule',
+      name: '角色认知边界',
+      enabled: true,
+      content:
+        '每个角色只能根据自己亲历、被告知或合理获知的内容行动，不得读取其他角色的私聊、秘密或旁白。',
+    },
+    {
+      id: 'cooldown-rule',
+      name: '消息冷却',
+      enabled: true,
+      content:
+        '不要让所有角色每轮都主动联系 user。除非剧情非常紧急，同一角色连续两轮主动发送消息时应降低再次行动的概率。',
+    },
+    {
+      id: 'dynamic-rule',
+      name: '动态触发',
+      enabled: true,
+      content:
+        '角色与 user 一起旅行、聚会、吃饭、庆祝或拍照时，可以发布动态、评论或生成照片；普通面对面交谈不必强行更新动态。',
+    },
+    {
+      id: 'silence-rule',
+      name: '允许无事发生',
+      enabled: true,
+      content:
+        '如果没有自然、合理的手机行动，必须允许本轮不产生任何新消息、动态或图片，禁止为了热闹而强行输出。',
+    },
+    {
+      id: 'reply-style-rule',
+      name: '真实聊天表达',
+      enabled: true,
+      content:
+        '即时通讯应符合角色平时的说话方式和当前情绪。允许短句、连续消息、表情包和延迟回复，但不要把正文旁白直接搬进聊天气泡。',
+    },
+    {
+      id: 'group-rule',
+      name: '群聊行动规则',
+      enabled: true,
+      content:
+        '群聊中只有合理在线且知道相关信息的成员可以发言。旁观群聊里的角色不知道 user 能查看；系统拉群必须有明确的剧情动机。',
+    },
+    {
+      id: 'profile-rule',
+      name: '角色资料低频更新',
+      enabled: true,
+      content:
+        '角色可以极低频率修改自己的公开 ID、签名、头像或背景墙，但只有在剧情出现明确契机时才更新。不得修改玩家给角色设置的备注。',
+    },
+    {
+      id: 'sticker-rule',
+      name: '表情包使用规则',
+      enabled: true,
+      content:
+        '只有当表情包注释与角色语气、关系和当前对话自然匹配时才选择 stickerId。不要连续刷表情包，也不要使用角色不可能拥有的专属表情包。',
+    },
+  ];
+
+  const DEFAULT_REGEX_RULES = [
+    {
+      id: 'hide-think',
+      name: '隐藏 think 思考内容',
+      enabled: true,
+      kind: 'replace',
+      pattern: '<think>[\\s\\S]*?<\\/think>',
+      flags: 'gi',
+      replacement: '',
+    },
+    {
+      id: 'fold-phone-context',
+      name: '折叠并入正文的手机内容',
+      enabled: true,
+      kind: 'fold',
+      pattern: '<phone_context>[\\s\\S]*?<\\/phone_context>',
+      flags: 'gi',
+      replacement: '📱 本轮手机内容',
+    },
+  ];
+
+  const DEFAULT_IMAGE_WORLD_BOOK = {
+    format: 'tavern-pocket-image-worldbook',
+    version: 1,
+    name: '酒馆小手机默认生图世界书',
+    entries: [
+      {
+        id: 'identity-consistency',
+        name: '角色外观一致性',
+        enabled: true,
+        content:
+          '保持角色的发色、瞳色、年龄、体型、常用服装与既有人设一致。若人设没有说明，不要擅自增加明显伤疤、纹身或种族特征。',
+      },
+      {
+        id: 'life-photo-style',
+        name: '生活照片质感',
+        enabled: true,
+        content:
+          '自拍、合照、旅行照和动态配图应像角色真实会拍摄并发布的生活照片，优先描述动作、镜头、光线、环境与氛围，避免每张都像摄影棚宣传照。',
+      },
+      {
+        id: 'image-trigger',
+        name: '值得记录才生图',
+        enabled: true,
+        content:
+          '只有剧情出现值得记录的时刻、角色需要头像或背景墙、动态明确需要配图时才请求生图。普通对话允许完全不生成图片。',
+      },
+      {
+        id: 'image-tag-format',
+        name: '生图标记格式',
+        enabled: true,
+        content:
+          '需要生图时，仅在 JSON 结果之后输出完整标记：[IMAGE]{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"完整提示词"}[/IMAGE]。不需要时不得输出标记。',
+      },
+    ],
+  };
+
+  const DEFAULT_GLOBAL_SETTINGS = {
+    schemaVersion: 4,
+    theme: 'midnight',
+    accent: 'blue',
+    visualStyle: 'classic',
+    wallpaper: '',
+    profile: {
+      name: '旅行者',
+      id: 'TP-10001',
+      signature: '正在故事里旅行。',
+      avatar: '',
+    },
+    contextTurns: 3,
+    phoneApi: {
+      enabled: false,
+      transport: 'profile',
+      profileId: '',
+      url: '',
+      model: '',
+      models: [],
+      temperature: 0.8,
+      maxTokens: 4096,
+      autoObserve: true,
+      connected: false,
+    },
+    imageGeneration: {
+      enabled: false,
+      autoAfterStory: true,
+      autoContactArt: true,
+    },
+    imageApi: {
+      transport: 'builtin',
+      url: '',
+      model: 'gpt-image-2',
+      size: '1024x1024',
+      negativePrompt: '',
+      comfyWorkflow: '',
+      naiSampler: 'k_euler',
+      naiSteps: 28,
+    },
+    regexRules: clone(DEFAULT_REGEX_RULES),
+    presets: clone(DEFAULT_RULES),
+    imageWorldBook: clone(DEFAULT_IMAGE_WORLD_BOOK),
+  };
+
+  const DEFAULT_CHAT_STATE = {
+    schemaVersion: 4,
+    summaries: [
+      {
+        id: 'summary-1',
+        title: '第一次总结摘要',
+        text: '',
+        updatedAt: '',
+        source: 'manual',
+      },
+    ],
+    contacts: [
+      {
+        id: 'shen-yan',
+        name: '沈砚',
+        initial: '砚',
+        color: '#405f9f',
+        signature: '慢一点也没关系，我会等。',
+        publicId: 'SY-0721',
+        remark: '',
+        avatar: '',
+        background: '',
+        backgroundStyle: 'aurora',
+        needsIdentityArt: false,
+      },
+      {
+        id: 'lin-zhou',
+        name: '林舟',
+        initial: '舟',
+        color: '#3f7f6d',
+        signature: '风把答案带到很远的地方。',
+        publicId: 'LZ-0518',
+        remark: '',
+        avatar: '',
+        background: '',
+        backgroundStyle: 'ocean',
+        needsIdentityArt: false,
+      },
+      {
+        id: 'xu-cheng',
+        name: '许澄',
+        initial: '澄',
+        color: '#9a646b',
+        signature: '今天也想留下一张照片。',
+        publicId: 'XC-1109',
+        remark: '',
+        avatar: '',
+        background: '',
+        backgroundStyle: 'dusk',
+        needsIdentityArt: false,
+      },
+    ],
+    groups: [
+      {
+        id: 'group-weekend',
+        name: '周末计划',
+        initial: '周',
+        color: '#5b6fab',
+        type: 'user',
+        memberIds: ['shen-yan', 'lin-zhou'],
+        signature: '一起决定周末去哪里。',
+        avatar: '',
+      },
+      {
+        id: 'group-observer',
+        name: '城南茶会',
+        initial: '茶',
+        color: '#7a6258',
+        type: 'observer',
+        memberIds: ['lin-zhou', 'xu-cheng'],
+        signature: '旁观模式 · 群成员不知道你能看见',
+        avatar: '',
+      },
+    ],
+    threads: {
+      'shen-yan': {
+        messages: [
+          {
+            id: 'seed-shen-1',
+            author: 'contact',
+            text: '到家后告诉我。',
+            time: '22:48',
+            status: 'sent',
+          },
+        ],
+      },
+      'lin-zhou': {
+        messages: [
+          {
+            id: 'seed-lin-1',
+            author: 'contact',
+            text: '下次把那家店的地址发给我。',
+            time: '昨天',
+            status: 'sent',
+          },
+        ],
+      },
+      'xu-cheng': {
+        messages: [
+          {
+            id: 'seed-xu-1',
+            author: 'contact',
+            text: '[图片]',
+            time: '周六',
+            status: 'sent',
+          },
+        ],
+      },
+      'group-weekend': {
+        messages: [
+          {
+            id: 'seed-group-1',
+            author: 'contact',
+            authorId: 'lin-zhou',
+            text: '周六下午有人有空吗？',
+            time: '今天',
+            status: 'sent',
+          },
+        ],
+      },
+      'group-observer': {
+        messages: [
+          {
+            id: 'seed-observer-1',
+            author: 'contact',
+            authorId: 'xu-cheng',
+            text: '那件事暂时别告诉她。',
+            time: '今天',
+            status: 'sent',
+          },
+        ],
+      },
+    },
+    drafts: {},
+    commentDrafts: {},
+    pendingLikes: [],
+    feed: [
+      {
+        id: 'feed-seed-1',
+        authorId: 'lin-zhou',
+        text: '傍晚的风很好，适合沿河一直走。',
+        time: '今天 18:42',
+        images: [
+          {
+            url: '',
+            prompt: '傍晚河岸的随手照片，橘粉色天空倒映在水面上，微风吹动岸边芦苇',
+            status: 'placeholder',
+          },
+        ],
+        likes: ['沈砚'],
+        comments: [{ id: 'comment-seed-1', authorId: 'shen-yan', text: '拍得不错。' }],
+        status: 'sent',
+      },
+    ],
+    gallery: [],
+    stickers: [],
+    pendingEvents: [],
+    deferredForPhone: [],
+    processedStoryIds: [],
+    runtime: {
+      lastRunAt: '',
+      lastError: '',
+    },
+  };
+
+  let previewGlobalSettings = clone(DEFAULT_GLOBAL_SETTINGS);
+  let previewChatState = clone(DEFAULT_CHAT_STATE);
+  let clockTimer = null;
+  let toastTimer = null;
+  let coordinatorBusy = false;
+  let queuedStoryPayload = null;
+  const runtimeListeners = [];
+
+  const ui = {
+    view: 'home',
+    commTab: 'messages',
+    activeContactId: null,
+    activeGroupId: null,
+    contactProfileId: null,
+    search: '',
+    feedComposerOpen: false,
+    feedAuthorFilter: '',
+    plusMenuOpen: false,
+    messageMenuId: '',
+    settingsOpen: '',
+    galleryTab: 'ai',
+    modal: null,
+  };
+
+  function getContext() {
+    try {
+      return window.SillyTavern?.getContext?.() ?? null;
+    } catch (error) {
+      console.warn(`[${MODULE_ID}] 暂时无法读取酒馆上下文。`, error);
+      return null;
+    }
+  }
+
+  function mergeDefaults(target, defaults) {
+    if (!target || typeof target !== 'object' || Array.isArray(target)) return clone(defaults);
+
+    for (const [key, defaultValue] of Object.entries(defaults)) {
+      if (!Object.hasOwn(target, key)) {
+        target[key] = clone(defaultValue);
+      } else if (
+        defaultValue &&
+        typeof defaultValue === 'object' &&
+        !Array.isArray(defaultValue) &&
+        target[key] &&
+        typeof target[key] === 'object' &&
+        !Array.isArray(target[key])
+      ) {
+        mergeDefaults(target[key], defaultValue);
+      }
+    }
+
+    return target;
+  }
+
+  function getGlobalSettings() {
+    const context = getContext();
+    if (!context?.extensionSettings) {
+      previewGlobalSettings = migrateGlobalSettings(
+        mergeDefaults(previewGlobalSettings, DEFAULT_GLOBAL_SETTINGS),
+      );
+      return previewGlobalSettings;
+    }
+
+    if (!context.extensionSettings[MODULE_ID]) {
+      context.extensionSettings[MODULE_ID] = clone(DEFAULT_GLOBAL_SETTINGS);
+    }
+
+    context.extensionSettings[MODULE_ID] = migrateGlobalSettings(
+      mergeDefaults(context.extensionSettings[MODULE_ID], DEFAULT_GLOBAL_SETTINGS),
+    );
+    return context.extensionSettings[MODULE_ID];
+  }
+
+  function getChatState() {
+    const context = getContext();
+    if (!context?.chatMetadata) {
+      previewChatState = migrateChatState(mergeDefaults(previewChatState, DEFAULT_CHAT_STATE));
+      return previewChatState;
+    }
+
+    if (!context.chatMetadata[CHAT_STATE_KEY]) {
+      context.chatMetadata[CHAT_STATE_KEY] = clone(DEFAULT_CHAT_STATE);
+    }
+
+    const state = migrateChatState(
+      mergeDefaults(context.chatMetadata[CHAT_STATE_KEY], DEFAULT_CHAT_STATE),
+    );
+
+    const oldNote = context.extensionSettings?.[MODULE_ID]?.note;
+    if (!summaryText(state) && typeof oldNote === 'string' && oldNote.trim()) {
+      state.summaries[0].text = oldNote;
+      state.summaries[0].updatedAt = new Date().toISOString();
+      state.summaries[0].source = 'migrated';
+    }
+
+    return state;
+  }
+
+  function migrateGlobalSettings(settings) {
+    if (Number(settings.schemaVersion) < 3) {
+      if (settings.imageApi?.enabled) settings.imageGeneration.enabled = true;
+      if (typeof settings.imagePromptBook === 'string' && settings.imagePromptBook.trim()) {
+        settings.imageWorldBook = clone(DEFAULT_IMAGE_WORLD_BOOK);
+        settings.imageWorldBook.entries.unshift({
+          id: 'legacy-image-prompt',
+          name: '从 0.2.0 迁移的生图提示词',
+          enabled: true,
+          content: settings.imagePromptBook.trim(),
+        });
+      }
+    }
+    settings.profile.signature ||= '正在故事里旅行。';
+    settings.phoneApi.maxTokens = Math.min(30000, Math.max(256, Number(settings.phoneApi.maxTokens) || 4096));
+    settings.visualStyle ||= 'classic';
+    settings.wallpaper ||= '';
+    settings.schemaVersion = 4;
+    return settings;
+  }
+
+  function migrateChatState(state) {
+    if (!Array.isArray(state.summaries) || !state.summaries.length) {
+      state.summaries = clone(DEFAULT_CHAT_STATE.summaries);
+    }
+    if (state.summary?.text && !state.summaries.some((item) => item.text)) {
+      Object.assign(state.summaries[0], {
+        text: state.summary.text,
+        updatedAt: state.summary.updatedAt || '',
+        source: state.summary.source || 'migrated',
+      });
+    }
+    for (const contact of state.contacts || []) {
+      contact.signature ||= '';
+      contact.publicId ||= `ID-${String(contact.id || '').slice(-6).toUpperCase()}`;
+      contact.remark ||= '';
+      contact.avatar ||= '';
+      contact.background ||= '';
+      contact.backgroundStyle ||= 'aurora';
+      if (typeof contact.needsIdentityArt !== 'boolean') contact.needsIdentityArt = !contact.avatar;
+    }
+    state.groups ||= [];
+    state.pendingLikes ||= [];
+    state.stickers ||= [];
+    state.deferredForPhone ||= [];
+    for (const item of state.gallery || []) item.source ||= 'ai';
+    state.schemaVersion = 4;
+    return state;
+  }
+
+  function summaryText(state = getChatState()) {
+    return (state.summaries || [])
+      .map((item) => String(item.text || '').trim())
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  function saveGlobalSettings() {
+    getContext()?.saveSettingsDebounced?.();
+  }
+
+  function saveChatState() {
+    const context = getContext();
+    context?.saveMetadataDebounced?.();
+    if (!context?.saveMetadataDebounced) context?.saveMetadata?.();
+  }
+
+  function getSessionSecret(kind) {
+    try {
+      return sessionStorage.getItem(`${MODULE_ID}:${kind}:key`) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  function setSessionSecret(kind, value) {
+    try {
+      if (value) sessionStorage.setItem(`${MODULE_ID}:${kind}:key`, value);
+      else sessionStorage.removeItem(`${MODULE_ID}:${kind}:key`);
+    } catch {
+      // Session storage may be unavailable in restrictive browser modes.
+    }
+  }
+
+  function setPath(target, path, value) {
+    const keys = path.split('.');
+    let cursor = target;
+    for (const key of keys.slice(0, -1)) {
+      if (!cursor[key] || typeof cursor[key] !== 'object') cursor[key] = {};
+      cursor = cursor[key];
+    }
+    cursor[keys.at(-1)] = value;
+  }
+
+  function getPath(target, path) {
+    return path.split('.').reduce((value, key) => value?.[key], target);
+  }
+
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;')
+      .replaceAll("'", '&#039;');
+  }
+
+  function escapeAttribute(value) {
+    return escapeHtml(value).replaceAll('`', '&#096;');
+  }
+
+  function makeId(prefix = 'item') {
+    if (crypto?.randomUUID) return `${prefix}-${crypto.randomUUID()}`;
+    return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function nowTime() {
+    return new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  }
+
+  function nowLabel() {
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(new Date());
+  }
+
+  function applyRegexRules(text) {
+    let output = String(text ?? '');
+    for (const rule of getGlobalSettings().regexRules) {
+      if (!rule.enabled || rule.kind !== 'replace' || !rule.pattern) continue;
+      try {
+        output = output.replace(new RegExp(rule.pattern, rule.flags || 'g'), rule.replacement || '');
+      } catch (error) {
+        console.warn(`[${MODULE_ID}] 已跳过无效正则：${rule.name}`, error);
+      }
+    }
+    return output.trim();
+  }
+
+  function isPhoneFoldEnabled() {
+    return getGlobalSettings().regexRules.some((rule) => rule.enabled && rule.kind === 'fold');
+  }
+
+  function contactById(id) {
+    return getChatState().contacts.find((contact) => contact.id === id) || null;
+  }
+
+  function profileAvatarMarkup(profile, size = 'large') {
+    const name = profile.name || '旅';
+    const content = profile.avatar
+      ? `<img src="${escapeAttribute(profile.avatar)}" alt="" />`
+      : `<span>${escapeHtml(name.slice(0, 1))}</span>`;
+    return `<span class="tp-avatar tp-avatar--${size} tp-avatar--profile">${content}</span>`;
+  }
+
+  function contactAvatarMarkup(contact, size = 'medium') {
+    const style = `--tp-avatar-color:${escapeAttribute(contact?.color || '#5577aa')}`;
+    const content = contact?.avatar
+      ? `<img src="${escapeAttribute(contact.avatar)}" alt="" />`
+      : `<span>${escapeHtml(contact?.initial || contact?.name?.slice(0, 1) || '?')}</span>`;
+    return `<span class="tp-avatar tp-avatar--${size}" style="${style}">${content}</span>`;
+  }
+
+  function groupById(id) {
+    return getChatState().groups.find((group) => group.id === id) || null;
+  }
+
+  function groupAvatarMarkup(group, size = 'medium') {
+    return contactAvatarMarkup(group, size);
+  }
+
+  function contactName(id) {
+    if (id === 'user') return getGlobalSettings().profile.name;
+    return contactById(id)?.name || groupById(id)?.name || '未知角色';
+  }
+
+  function contactDisplayName(contact) {
+    return contact?.remark?.trim() || contact?.name || '未知角色';
+  }
+
+  function groupMemberSummary(group) {
+    const names = (group?.memberIds || [])
+      .map((id) => contactById(id)?.name)
+      .filter(Boolean);
+    if (!names.length) return '暂无成员';
+    return `${names.slice(0, 3).join('、')}${names.length > 3 ? '…' : ''}`;
+  }
+
+  function currentCharacterCard(includeFull = false) {
+    const context = getContext();
+    const character =
+      context?.characters?.[context.characterId] ||
+      context?.character ||
+      null;
+    if (!character) {
+      return {
+        name: context?.name2 || '当前角色卡',
+        description: '本地预览模式：安装进 SillyTavern 后，这里会读取当前角色卡的名称与基础设定。',
+        personality: '',
+        scenario: '',
+      };
+    }
+    const clip = (value, max = 12000) => String(value || '').trim().slice(0, max);
+    const card = {
+      name: clip(character.name || context?.name2 || '当前角色卡', 120),
+      description: clip(character.description),
+      personality: clip(character.personality),
+      scenario: clip(character.scenario),
+    };
+    if (includeFull) {
+      Object.assign(card, {
+        firstMessage: clip(character.first_mes || character.firstMessage),
+        exampleMessages: clip(character.mes_example || character.exampleMessages),
+        creatorNotes: clip(character.creator_notes || character.creatorNotes),
+        systemPrompt: clip(character.system_prompt || character.systemPrompt),
+        postHistoryInstructions: clip(
+          character.post_history_instructions || character.postHistoryInstructions,
+        ),
+      });
+    }
+    return card;
+  }
+
+  function characterCardSummary(card = currentCharacterCard()) {
+    const source = card.personality || card.description || card.scenario || '角色卡基础信息将在进入酒馆后显示。';
+    return String(source).replace(/\s+/g, ' ').trim().slice(0, 96);
+  }
+
+  function imageWorldBookText(book = getGlobalSettings().imageWorldBook) {
+    return (book?.entries || [])
+      .filter((entry) => entry.enabled !== false)
+      .map((entry) => `【${entry.name || '未命名规则'}】\n${String(entry.content || '').trim()}`)
+      .join('\n\n');
+  }
+
+  function imageWorldBookFromText(text, previous = getGlobalSettings().imageWorldBook) {
+    const source = String(text || '').trim();
+    if (!source) throw new Error('生图世界书内容不能为空');
+    const sections = [];
+    let current = null;
+    for (const line of source.split(/\r?\n/)) {
+      const heading = line.match(/^\s*【(.+?)】\s*$/);
+      if (heading) {
+        if (current?.content.trim()) sections.push(current);
+        current = { name: heading[1].trim(), content: '' };
+      } else {
+        current ||= { name: '生图规则', content: '' };
+        current.content += `${current.content ? '\n' : ''}${line}`;
+      }
+    }
+    if (current?.content.trim()) sections.push(current);
+    return {
+      format: 'tavern-pocket-image-worldbook',
+      version: Number(previous?.version) || 1,
+      name: String(previous?.name || '酒馆小手机生图世界书'),
+      entries: sections.map((entry, index) => ({
+        id: previous?.entries?.[index]?.id || makeId(`image-rule-${index}`),
+        name: entry.name,
+        enabled: true,
+        content: entry.content.trim(),
+      })),
+    };
+  }
+
+  function stickerById(id) {
+    return getChatState().stickers.find((item) => item.id === id) || null;
+  }
+
+  function iconMarkup(name) {
+    const icons = {
+      communication: '●',
+      summary: '≡',
+      gallery: '▧',
+      about: '⚙',
+      message: '••',
+      contacts: '♙',
+      dynamic: '◔',
+      search: '⌕',
+      add: '+',
+      back: '‹',
+      send: '➤',
+      image: '▧',
+      appearance: '✦',
+      group: '♟',
+      upload: '↑',
+      recall: '↶',
+      like: '♡',
+      sticker: '☺',
+      import: '⇩',
+      export: '⇧',
+      save: '✓',
+      wallpaper: '▦',
+      shuffle: '⤨',
+    };
+    return `<span aria-hidden="true">${icons[name] || '•'}</span>`;
+  }
+
+  function createRootMarkup() {
+    return `
+      <div id="${ROOT_ID}" class="tp-root" data-tp-theme="midnight" data-tp-accent="blue">
+        <button class="tp-launcher" type="button" data-tp-action="open" aria-label="打开酒馆小手机">
+          <span class="tp-launcher__pulse" aria-hidden="true"></span>
+          <span class="tp-launcher__phone" aria-hidden="true">▯</span>
+        </button>
+
+        <button class="tp-backdrop" type="button" data-tp-action="close" aria-label="关闭酒馆小手机"></button>
+
+        <section class="tp-phone" role="dialog" aria-modal="true" aria-label="酒馆小手机" aria-hidden="true">
+          <div class="tp-phone__frame">
+            <div class="tp-status-bar">
+              <time data-tp-clock>--:--</time>
+              <span class="tp-status-bar__island" aria-hidden="true"></span>
+              <div class="tp-status-bar__signals" aria-label="模拟手机状态">
+                <span>▥</span><span>⌁</span><span>▰</span>
+                <button type="button" data-tp-action="close" aria-label="关闭小手机">×</button>
+              </div>
+            </div>
+            <div class="tp-stage" data-tp-stage></div>
+            <button class="tp-home-indicator" type="button" data-tp-action="home" aria-label="返回小手机主页">
+              <span></span>
+            </button>
+          </div>
+        </section>
+
+        <dialog class="tp-modal" data-tp-modal>
+          <div data-tp-modal-body></div>
+        </dialog>
+        <div class="tp-toast" data-tp-toast role="status" aria-live="polite"></div>
+      </div>
+    `;
+  }
+
+  function genericHeader(title, subtitle = '') {
+    return `
+      <header class="tp-page-header">
+        <button class="tp-round-button" type="button" data-tp-action="home" aria-label="返回主页">${iconMarkup(
+          'back',
+        )}</button>
+        <div>
+          <h2>${escapeHtml(title)}</h2>
+          ${subtitle ? `<p>${escapeHtml(subtitle)}</p>` : ''}
+        </div>
+        <span class="tp-page-header__spacer"></span>
+      </header>
+    `;
+  }
+
+  function homeMarkup() {
+    const state = getChatState();
+    const count = batchCount();
+    const character = currentCharacterCard();
+    return `
+      <section class="tp-screen tp-home-screen">
+        <header class="tp-home-header">
+          <strong>小手机</strong>
+          <span class="tp-home-header__date">${escapeHtml(
+            new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(new Date()),
+          )}</span>
+        </header>
+
+        <section class="tp-character-card">
+          <span class="tp-character-card__mark">角色卡</span>
+          <div>
+            <strong>${escapeHtml(character.name)}</strong>
+            <p>${escapeHtml(characterCardSummary(character))}</p>
+          </div>
+          <small>${escapeHtml(
+            [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
+              .filter(Boolean)
+              .join(' · ') || '等待读取酒馆角色卡',
+          )}</small>
+        </section>
+
+        <div class="tp-app-grid">
+          <button class="tp-app-card tp-app-card--communication" type="button" data-tp-action="open-app" data-tp-app="communication" aria-label="通讯">
+            <span class="tp-app-card__icon">${iconMarkup('communication')}</span>
+            <strong>通讯</strong>
+            ${count ? `<b class="tp-badge">${count}</b>` : ''}
+          </button>
+          <button class="tp-app-card" type="button" data-tp-action="open-app" data-tp-app="summary" aria-label="小总结">
+            <span class="tp-app-card__icon tp-app-card__icon--amber">${iconMarkup('summary')}</span>
+            <strong>小总结</strong>
+          </button>
+          <button class="tp-app-card" type="button" data-tp-action="open-app" data-tp-app="gallery" aria-label="相册">
+            <span class="tp-app-card__icon tp-app-card__icon--rose">${iconMarkup('gallery')}</span>
+            <strong>相册</strong>
+          </button>
+          <button class="tp-app-card" type="button" data-tp-action="open-app" data-tp-app="about" aria-label="关于">
+            <span class="tp-app-card__icon tp-app-card__icon--slate">${iconMarkup('about')}</span>
+            <strong>关于</strong>
+          </button>
+        </div>
+
+        <p class="tp-home-hint">${state.gallery.length ? `相册里有 ${state.gallery.length} 张内容` : '点击 App 图标进入'}</p>
+      </section>
+    `;
+  }
+
+  function communicationHeaderMarkup() {
+    const profile = getGlobalSettings().profile;
+    return `
+      <header class="tp-comm-header">
+        <button class="tp-round-button tp-comm-exit" type="button" data-tp-action="home" aria-label="退出通讯">${iconMarkup(
+          'back',
+        )}</button>
+        <button class="tp-profile-chip tp-profile-chip--comm" type="button" data-tp-action="edit-profile">
+          ${profileAvatarMarkup(profile, 'medium')}
+          <span>
+            <strong>${escapeHtml(profile.name)}</strong>
+            <small>${escapeHtml(profile.id)}${profile.signature ? ` · ${escapeHtml(profile.signature)}` : ''} ›</small>
+          </span>
+        </button>
+        <button class="tp-comm-add" type="button" data-tp-action="toggle-plus-menu" aria-label="新增">${iconMarkup(
+          'add',
+        )}</button>
+        ${
+          ui.plusMenuOpen
+            ? `<div class="tp-plus-menu">
+                <button type="button" data-tp-action="add-contact">${iconMarkup('contacts')}<span>新增联系人</span></button>
+                <button type="button" data-tp-action="add-group">${iconMarkup('group')}<span>新增群聊</span></button>
+              </div>`
+            : ''
+        }
+      </header>
+    `;
+  }
+
+  function messageListMarkup() {
+    const state = getChatState();
+    const query = ui.search.trim().toLowerCase();
+    const contacts = state.contacts.filter((contact) => {
+      const thread = state.threads[contact.id]?.messages || [];
+      const lastText = thread.at(-1)?.text || '';
+      return (
+        !query ||
+        `${contact.name} ${contact.remark || ''} ${contact.publicId || ''} ${contact.signature} ${lastText}`
+          .toLowerCase()
+          .includes(query)
+      );
+    });
+    const groups = state.groups.filter((group) => {
+      const thread = state.threads[group.id]?.messages || [];
+      return !query || `${group.name} ${thread.at(-1)?.text || ''}`.toLowerCase().includes(query);
+    });
+
+    if (!contacts.length && !groups.length) {
+      return `<div class="tp-empty"><span>⌕</span><strong>没有找到会话</strong><p>换一个名字或关键词试试。</p></div>`;
+    }
+
+    return `
+      <div class="tp-chat-list">
+        ${contacts
+          .map((contact) => {
+            const messages = state.threads[contact.id]?.messages || [];
+            const last = messages.at(-1);
+            const draftCount = messages.filter((message) =>
+              ['queued', 'draft', 'recall-queued'].includes(message.status),
+            ).length;
+            return `
+              <button class="tp-chat-row" type="button" data-tp-action="open-thread" data-tp-contact-id="${escapeAttribute(
+                 contact.id,
+               )}">
+                ${contactAvatarMarkup(contact, 'medium')}
+                <span class="tp-chat-row__content">
+                  <span class="tp-chat-row__top">
+                    <strong>${escapeHtml(contactDisplayName(contact))}</strong>
+                    <time>${escapeHtml(last?.time || '')}</time>
+                  </span>
+                  <span class="tp-chat-row__preview">
+                    ${escapeHtml(applyRegexRules(last?.text || '还没有消息'))}
+                  </span>
+                </span>
+                ${draftCount ? `<b class="tp-badge tp-badge--draft">${draftCount}</b>` : ''}
+              </button>
+            `;
+          })
+          .join('')}
+        ${groups
+          .map((group) => {
+            const messages = state.threads[group.id]?.messages || [];
+            const last = messages.at(-1);
+            const queued = messages.filter((message) => message.status === 'queued').length;
+            return `
+              <button class="tp-chat-row" type="button" data-tp-action="open-group-thread" data-tp-group-id="${escapeAttribute(
+                group.id,
+              )}">
+                ${groupAvatarMarkup(group, 'medium')}
+                <span class="tp-chat-row__content">
+                  <span class="tp-chat-row__top"><strong>${escapeHtml(group.name)}</strong><time>${escapeHtml(
+                    last?.time || '',
+                  )}</time></span>
+                  <span class="tp-chat-row__preview">${group.type === 'observer' ? '【旁观】' : ''}${escapeHtml(
+                    applyRegexRules(last?.text || '还没有消息'),
+                  )}</span>
+                </span>
+                ${queued ? `<b class="tp-badge tp-badge--draft">${queued}</b>` : ''}
+              </button>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function contactsMarkup() {
+    const state = getChatState();
+    const query = ui.search.trim().toLowerCase();
+    const contacts = state.contacts.filter((contact) =>
+      !query
+        ? true
+        : `${contact.name} ${contact.remark || ''} ${contact.publicId || ''} ${contact.signature}`
+            .toLowerCase()
+            .includes(query),
+    );
+    const groups = state.groups.filter((group) =>
+      !query ? true : `${group.name} ${group.signature}`.toLowerCase().includes(query),
+    );
+    return `
+      <div class="tp-section-label">联系人 · ${contacts.length}</div>
+      <div class="tp-contact-list">
+        ${contacts
+          .map(
+            (contact) => `
+              <article class="tp-contact-row">
+                <button class="tp-contact-main" type="button" data-tp-action="open-contact-home" data-tp-contact-id="${escapeAttribute(
+                  contact.id,
+                )}" aria-label="查看 ${escapeAttribute(contactDisplayName(contact))} 的主页">
+                  ${contactAvatarMarkup(contact, 'medium')}
+                  <span><strong>${escapeHtml(contactDisplayName(contact))}</strong><small>${escapeHtml(
+                    `${contact.publicId || '未设置 ID'}${contact.remark ? ` · 本名 ${contact.name}` : ''}`,
+                  )}</small></span>
+                </button>
+                <button class="tp-contact-message" type="button" data-tp-action="open-thread" data-tp-contact-id="${escapeAttribute(
+                  contact.id,
+                )}" aria-label="给 ${escapeAttribute(contactDisplayName(contact))} 发消息">${iconMarkup(
+                  'message',
+                )}<span>消息</span></button>
+              </article>
+            `,
+          )
+          .join('')}
+      </div>
+      <div class="tp-section-label">群聊 · ${groups.length}</div>
+      <div class="tp-contact-list">
+        ${groups
+          .map(
+            (group) => `
+              <button class="tp-contact-row tp-contact-row--group" type="button" data-tp-action="open-group-thread" data-tp-group-id="${escapeAttribute(
+                group.id,
+              )}">
+                ${groupAvatarMarkup(group, 'medium')}
+                <span><strong>${escapeHtml(group.name)}</strong><small>${
+                  group.type === 'observer'
+                    ? `旁观 · ${escapeHtml(groupMemberSummary(group))}`
+                    : escapeHtml(groupMemberSummary(group))
+                }</small></span>
+              </button>
+            `,
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  function feedMediaMarkup(item) {
+    const media = Array.isArray(item.images) ? item.images : [];
+    if (!media.length) return '';
+    return `<div class="tp-feed-images">${media
+      .map((image) => {
+        const entry = typeof image === 'string' ? { url: image, prompt: '', status: 'ready' } : image;
+        return entry.url
+          ? `<img src="${escapeAttribute(entry.url)}" alt="${escapeAttribute(entry.prompt || '动态图片')}" />`
+          : `<div class="tp-image-placeholder"><span>${iconMarkup('image')}</span><p>${escapeHtml(
+              entry.prompt || '图片内容等待生成',
+            )}</p></div>`;
+      })
+      .join('')}</div>`;
+  }
+
+  function feedMarkup() {
+    const state = getChatState();
+    const profile = getGlobalSettings().profile;
+    const feedItems = ui.feedAuthorFilter
+      ? state.feed.filter((item) => item.authorId === ui.feedAuthorFilter)
+      : state.feed;
+    return `
+      <div class="tp-feed-toolbar">
+        <p><strong>${ui.feedAuthorFilter ? `${escapeHtml(contactName(ui.feedAuthorFilter))}的动态` : '好友动态'}</strong><small>点赞、评论和发布内容会先汇总到底部，由你选择处理方式</small></p>
+        ${
+          ui.feedAuthorFilter
+            ? '<button class="tp-small-button" type="button" data-tp-action="clear-feed-filter">全部</button>'
+            : ''
+        }
+        <button class="tp-small-button" type="button" data-tp-action="toggle-feed-composer">发布</button>
+      </div>
+      ${
+        ui.feedComposerOpen
+          ? `
+            <div class="tp-feed-composer">
+              <textarea data-tp-feed-draft maxlength="500" placeholder="这一刻想分享什么？">${escapeHtml(
+                state.feedDraft || '',
+              )}</textarea>
+              <div><span>发送后会进入统一队列</span><button type="button" data-tp-action="stage-post">发送</button></div>
+            </div>
+          `
+          : ''
+      }
+      <div class="tp-feed">
+        ${feedItems
+          .map((item) => {
+            const author = item.authorId === 'user' ? profile : contactById(item.authorId);
+            const isUser = item.authorId === 'user';
+            return `
+              <article class="tp-feed-card ${
+                item.status === 'queued' || item.status === 'draft' ? 'is-draft' : ''
+              }">
+                <header>
+                  ${isUser ? profileAvatarMarkup(profile, 'small') : contactAvatarMarkup(author, 'small')}
+                  <span><strong>${escapeHtml(author?.name || '未知角色')}</strong><small>${escapeHtml(
+                    item.time,
+                  )}${item.status === 'queued' || item.status === 'draft' ? ' · 待发送' : ''}</small></span>
+                </header>
+                <p>${escapeHtml(applyRegexRules(item.text))}</p>
+                ${feedMediaMarkup(item)}
+                <footer>
+                  <button type="button" class="${item.likes?.includes('user') ? 'is-active' : ''}" data-tp-action="toggle-like" data-tp-feed-id="${escapeAttribute(
+                    item.id,
+                  )}">♡ ${item.likes?.length || 0}</button>
+                  <span>◌ ${item.comments?.length || 0}</span>
+                </footer>
+                ${
+                  item.comments?.length
+                    ? `<div class="tp-comments">${item.comments
+                        .map((comment) => {
+                          const commenter =
+                            comment.authorId === 'user' ? profile : contactById(comment.authorId);
+                          return `<p><strong>${escapeHtml(commenter?.name || '未知')}：</strong>${escapeHtml(
+                            applyRegexRules(comment.text),
+                          )}</p>`;
+                        })
+                        .join('')}</div>`
+                    : ''
+                }
+                <div class="tp-comment-box">
+                  <input data-tp-comment-draft="${escapeAttribute(item.id)}" value="${escapeAttribute(
+                    state.commentDrafts[item.id] || '',
+                  )}" placeholder="写一条评论…" />
+                  <button type="button" data-tp-action="stage-comment" data-tp-feed-id="${escapeAttribute(
+                    item.id,
+                  )}">评论</button>
+                </div>
+              </article>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function batchCount() {
+    const state = getChatState();
+    const messages = Object.values(state.threads).flatMap((thread) =>
+      thread.messages.filter(
+        (message) => message.author === 'user' && ['queued', 'draft', 'recall-queued'].includes(message.status),
+      ),
+    );
+    const posts = state.feed.filter(
+      (item) => item.authorId === 'user' && ['queued', 'draft'].includes(item.status),
+    );
+    const comments = state.feed.flatMap((item) =>
+      (item.comments || []).filter(
+        (comment) => comment.authorId === 'user' && ['queued', 'draft'].includes(comment.status),
+      ),
+    );
+    return messages.length + posts.length + comments.length + state.pendingLikes.length;
+  }
+
+  function communicationMarkup() {
+    const activeBody =
+      ui.commTab === 'contacts' ? contactsMarkup() : ui.commTab === 'dynamic' ? feedMarkup() : messageListMarkup();
+    const count = batchCount();
+    return `
+      <section class="tp-screen tp-comm-screen">
+        ${communicationHeaderMarkup()}
+        ${
+          ui.commTab === 'dynamic'
+            ? ''
+            : `<label class="tp-search">${iconMarkup('search')}<input type="search" data-tp-search value="${escapeAttribute(
+                ui.search,
+              )}" placeholder="搜索" /></label>`
+        }
+        <main class="tp-comm-content">${activeBody}</main>
+        <section class="tp-send-choice ${count ? 'has-items' : ''}">
+          <span>${count ? `有 ${count} 项等待处理` : '回复后可以选择去向'}</span>
+          <div>
+            <button type="button" data-tp-action="batch-send" ${
+              count === 0 || coordinatorBusy ? 'disabled' : ''
+            }><strong>${coordinatorBusy ? '处理中…' : '立即让手机 AI 回应'}</strong><small>继续线上聊天</small></button>
+            <button type="button" data-tp-action="defer-batch" ${
+              count === 0 || coordinatorBusy ? 'disabled' : ''
+            }><strong>只保存到正文</strong><small>下一轮再由手机 AI 跟进</small></button>
+          </div>
+        </section>
+        <nav class="tp-comm-nav" aria-label="通讯导航">
+          ${commNavButton('messages', 'message', '消息')}
+          ${commNavButton('contacts', 'contacts', '联系人')}
+          ${commNavButton('dynamic', 'dynamic', '动态')}
+        </nav>
+      </section>
+    `;
+  }
+
+  function commNavButton(tab, icon, label) {
+    return `<button class="${ui.commTab === tab ? 'is-active' : ''}" type="button" data-tp-action="comm-tab" data-tp-tab="${tab}">
+      ${iconMarkup(icon)}<span>${label}</span>
+    </button>`;
+  }
+
+  function messageBodyMarkup(message, actorName) {
+    if (message.status === 'recalled' || message.status === 'recall-queued') {
+      return `<p class="tp-recall-copy">${escapeHtml(
+        message.author === 'user' ? '你撤回了一条消息' : `${actorName}撤回了一条消息`,
+      )}</p>`;
+    }
+    const sticker = stickerById(message.stickerId);
+    return `${
+      sticker
+        ? `<figure class="tp-message-sticker"><img src="${escapeAttribute(sticker.url)}" alt="${escapeAttribute(
+            sticker.note || '表情包',
+          )}" /><figcaption>${escapeHtml(sticker.note || '表情包')}</figcaption></figure>`
+        : ''
+    }${message.text ? `<p>${escapeHtml(applyRegexRules(message.text))}</p>` : ''}`;
+  }
+
+  function chatMessageMarkup(message, threadId, partner, isGroup = false) {
+    const isUser = message.author === 'user';
+    const actor = isUser
+      ? getGlobalSettings().profile
+      : isGroup
+        ? contactById(message.authorId) || partner
+        : partner;
+    const actorName = isUser ? getGlobalSettings().profile.name : actor?.name || partner?.name || '角色';
+    const status = ['queued', 'draft'].includes(message.status)
+      ? ' · 待处理'
+      : message.status === 'deferred'
+        ? ' · 已保存到正文'
+        : '';
+    return `
+      <div class="tp-bubble-row ${isUser ? 'is-user' : 'is-contact'} ${
+        ['queued', 'draft'].includes(message.status) ? 'is-draft' : ''
+      } ${message.status === 'recalled' || message.status === 'recall-queued' ? 'is-recalled' : ''}">
+        ${
+          !isUser
+            ? `<div class="tp-message-avatar">${contactAvatarMarkup(actor, 'small')}<small>${escapeHtml(
+                actorName,
+              )}</small></div>`
+            : ''
+        }
+        <div class="tp-bubble">
+          <button type="button" data-tp-action="toggle-message-menu" data-tp-message-id="${escapeAttribute(
+            message.id,
+          )}" data-tp-thread-id="${escapeAttribute(threadId)}">
+            ${messageBodyMarkup(message, actorName)}
+            <small>${escapeHtml(message.time)}${status}</small>
+          </button>
+          ${
+            ui.messageMenuId === message.id &&
+            isUser &&
+            !['recalled', 'recall-queued'].includes(message.status)
+              ? `<div class="tp-message-menu"><button type="button" data-tp-action="recall-message" data-tp-message-id="${escapeAttribute(
+                  message.id,
+                )}" data-tp-thread-id="${escapeAttribute(threadId)}">撤回</button></div>`
+              : ''
+          }
+        </div>
+        ${
+          isUser
+            ? `<div class="tp-message-avatar tp-message-avatar--user">${profileAvatarMarkup(
+                getGlobalSettings().profile,
+                'small',
+              )}<small>我</small></div>`
+            : ''
+        }
+      </div>
+    `;
+  }
+
+  function threadMarkup(contactId) {
+    const state = getChatState();
+    const contact = contactById(contactId);
+    if (!contact) {
+      ui.activeContactId = null;
+      return communicationMarkup();
+    }
+    const messages = state.threads[contact.id]?.messages || [];
+    return `
+      <section class="tp-screen tp-thread-screen">
+        <header class="tp-thread-header">
+          <button class="tp-round-button" type="button" data-tp-action="back-to-communication" aria-label="返回通讯">${iconMarkup(
+            'back',
+          )}</button>
+          <button class="tp-thread-person" type="button" data-tp-action="open-contact-home" data-tp-contact-id="${escapeAttribute(
+            contact.id,
+          )}">${contactAvatarMarkup(contact, 'small')}<span><strong>${escapeHtml(
+            contactDisplayName(contact),
+          )}</strong><small>${escapeHtml(contact.publicId || '查看主页')}</small></span></button>
+          <i></i>
+        </header>
+        <main class="tp-thread-messages" data-tp-thread-messages>
+          ${messages.map((message) => chatMessageMarkup(message, contact.id, contact)).join('')}
+        </main>
+        <div class="tp-thread-compose">
+          <textarea data-tp-thread-draft="${escapeAttribute(contact.id)}" placeholder="回复 ${escapeAttribute(
+             contact.name,
+           )}…">${escapeHtml(state.drafts[contact.id] || '')}</textarea>
+          <button class="tp-compose-send" type="button" data-tp-action="queue-message" data-tp-contact-id="${escapeAttribute(
+            contact.id,
+          )}" aria-label="发送消息">${iconMarkup('send')}</button>
+        </div>
+      </section>
+    `;
+  }
+
+  function contactProfileMarkup(contactId) {
+    const contact = contactById(contactId);
+    if (!contact) return communicationMarkup();
+    const background = contact.background
+      ? `style="background-image:url('${escapeAttribute(contact.background)}')"`
+      : '';
+    return `
+      <section class="tp-screen tp-contact-profile-screen">
+        <header class="tp-profile-wall tp-profile-wall--${escapeAttribute(
+          contact.backgroundStyle || 'aurora',
+        )} ${contact.background ? 'has-image' : ''}" ${background}>
+          <button class="tp-round-button" type="button" data-tp-action="back-to-communication" aria-label="返回通讯">${iconMarkup(
+            'back',
+          )}</button>
+          <button class="tp-small-button" type="button" data-tp-action="edit-contact" data-tp-contact-id="${escapeAttribute(
+            contact.id,
+          )}">编辑</button>
+        </header>
+        <main class="tp-contact-profile">
+          <div class="tp-profile-identity">
+            ${contactAvatarMarkup(contact, 'hero')}
+            <div>
+              <h2>${escapeHtml(contact.name)}</h2>
+              <span>${escapeHtml(contact.publicId || '未设置公开 ID')}</span>
+              ${contact.remark ? `<small>备注：${escapeHtml(contact.remark)}</small>` : ''}
+            </div>
+          </div>
+          <p class="tp-profile-signature">${escapeHtml(
+            contact.signature || '这个人还没有留下个性签名。',
+          )}</p>
+          <div class="tp-contact-actions">
+            <button type="button" data-tp-action="open-thread" data-tp-contact-id="${escapeAttribute(
+              contact.id,
+            )}">${iconMarkup('message')}<span>发送消息</span></button>
+            <button type="button" data-tp-action="open-contact-dynamic" data-tp-contact-id="${escapeAttribute(
+              contact.id,
+            )}">${iconMarkup('dynamic')}<span>动态</span></button>
+          </div>
+          <p class="tp-profile-edit-hint">头像、背景墙与专属图库都收在左上角“编辑”中。</p>
+        </main>
+      </section>
+    `;
+  }
+
+  function groupThreadMarkup(groupId) {
+    const state = getChatState();
+    const group = groupById(groupId);
+    if (!group) return communicationMarkup();
+    const messages = state.threads[group.id]?.messages || [];
+    return `
+      <section class="tp-screen tp-thread-screen">
+        <header class="tp-thread-header">
+          <button class="tp-round-button" type="button" data-tp-action="back-to-communication" aria-label="返回通讯">${iconMarkup(
+            'back',
+          )}</button>
+          ${groupAvatarMarkup(group, 'small')}
+          <span><strong>${escapeHtml(group.name)}</strong><small>${
+            group.type === 'observer'
+              ? `旁观 · ${escapeHtml(groupMemberSummary(group))}`
+              : escapeHtml(groupMemberSummary(group))
+          }</small></span><i></i>
+        </header>
+        <main class="tp-thread-messages">
+          ${messages.map((message) => chatMessageMarkup(message, group.id, group, true)).join('')}
+        </main>
+        ${
+          group.type === 'observer'
+            ? '<div class="tp-observer-note">旁观模式只能查看；你无法发言，角色也不知道你能看到这里。</div>'
+            : `<div class="tp-thread-compose"><textarea data-tp-thread-draft="${escapeAttribute(
+                group.id,
+              )}" placeholder="发送到 ${escapeAttribute(group.name)}…">${escapeHtml(
+                state.drafts[group.id] || '',
+              )}</textarea><button class="tp-compose-send" type="button" data-tp-action="queue-group-message" data-tp-group-id="${escapeAttribute(
+                group.id,
+              )}" aria-label="发送群聊消息">${iconMarkup('send')}</button></div>`
+        }
+      </section>
+    `;
+  }
+
+  function ordinalSummaryName(index) {
+    const names = ['一', '二', '三', '四', '五', '六', '七', '八', '九', '十'];
+    return `第${names[index] || index + 1}次总结摘要`;
+  }
+
+  function summaryMarkup() {
+    const settings = getGlobalSettings();
+    const state = getChatState();
+    return `
+      <section class="tp-screen tp-page-screen">
+        ${genericHeader('小总结', `发送最近 ${settings.contextTurns} 条正文时一并提供`)}
+        <main class="tp-page-scroll">
+          <div class="tp-summary-list">
+            ${state.summaries
+              .map(
+                (summary, index) => `
+                  <details class="tp-summary-item">
+                    <summary><span><strong>${escapeHtml(
+                      summary.title || ordinalSummaryName(index),
+                    )}</strong><small>${summary.text ? `${summary.text.length} 字` : '尚未填写'}</small></span><b>⌄</b></summary>
+                    <div>
+                      <label class="tp-field tp-field--compact"><span>摘要名称</span><input data-tp-summary-title="${escapeAttribute(
+                        summary.id,
+                      )}" value="${escapeAttribute(summary.title || ordinalSummaryName(index))}" /></label>
+                      <label class="tp-field"><span>摘要正文</span><textarea class="tp-summary-editor" data-tp-summary-text="${escapeAttribute(
+                        summary.id,
+                      )}" maxlength="16000" placeholder="记录剧情、关系变化与重要约定…">${escapeHtml(
+                        summary.text,
+                      )}</textarea></label>
+                      <div class="tp-summary-meta"><span>${
+                        summary.updatedAt ? `更新于 ${escapeHtml(formatDate(summary.updatedAt))}` : '尚未保存'
+                      }</span><button class="tp-text-button" type="button" data-tp-action="delete-summary" data-tp-summary-id="${escapeAttribute(
+                        summary.id,
+                      )}">删除</button></div>
+                    </div>
+                  </details>
+                `,
+              )
+              .join('')}
+          </div>
+          <div class="tp-summary-actions">
+            <button class="tp-secondary-button" type="button" data-tp-action="add-summary">＋ 新增摘要</button>
+            <button class="tp-primary-button" type="button" data-tp-action="save-summaries">保存修改</button>
+          </div>
+
+          <div class="tp-summary-generator">
+            <strong>自动生成小总结</strong>
+            <p>指定 SillyTavern 聊天楼层范围，生成后回填到选中的摘要。</p>
+            <div class="tp-summary-sentence">
+              <span>从</span>
+              <input aria-label="起始楼层" type="number" min="0" data-tp-summary-range="start" value="0" />
+              <span>楼 到</span>
+              <input aria-label="结束楼层" type="number" min="0" data-tp-summary-range="end" value="${Math.max(
+                0,
+                (getContext()?.chat?.length || 1) - 1,
+              )}" />
+              <span>楼</span>
+            </div>
+            <label class="tp-summary-target"><span>回填到：</span><select data-tp-summary-target>${state.summaries
+                .map(
+                  (summary, index) =>
+                    `<option value="${escapeAttribute(summary.id)}">${escapeHtml(
+                      summary.title || ordinalSummaryName(index),
+                    )}</option>`,
+                )
+                .join('')}</select></label>
+            <button class="tp-primary-button tp-full-button" type="button" data-tp-action="generate-summary-range" ${
+              coordinatorBusy ? 'disabled' : ''
+            }>${coordinatorBusy ? '手机 AI 正在整理…' : '确认并生成'}</button>
+          </div>
+        </main>
+      </section>
+    `;
+  }
+
+  function galleryItemMarkup(item) {
+    const owner = contactById(item.authorId);
+    return `
+      <article class="tp-gallery-item ${item.status !== 'ready' ? 'is-placeholder' : ''}">
+        ${
+          item.url
+            ? `<img src="${escapeAttribute(item.url)}" alt="${escapeAttribute(item.prompt || '相册照片')}" />`
+            : `<div><span>${iconMarkup('image')}</span><small>${escapeHtml(
+                item.status === 'waiting'
+                  ? item.prompt || '等待配置生图 API'
+                  : `生成中：${item.prompt || ''}`,
+              )}</small></div>`
+        }
+        <footer><strong>${escapeHtml(owner ? `${owner.name}的专属图库` : '通用图库')}</strong><small>${escapeHtml(
+          item.time || '',
+        )}</small></footer>
+      </article>
+    `;
+  }
+
+  function galleryCollectionMarkup(items, emptyText) {
+    return items.length
+      ? `<div class="tp-gallery-grid">${items.map(galleryItemMarkup).join('')}</div>`
+      : `<div class="tp-empty tp-empty--gallery"><span>▧</span><strong>这里还没有图片</strong><p>${escapeHtml(
+          emptyText,
+        )}</p></div>`;
+  }
+
+  function stickerGalleryMarkup(state) {
+    return `
+      <button class="tp-secondary-button tp-full-button tp-upload-button" type="button" data-tp-action="add-sticker">${iconMarkup(
+        'sticker',
+      )} 上传表情包并添加注释</button>
+      ${
+        state.stickers.length
+          ? `<div class="tp-sticker-grid">${state.stickers
+              .map(
+                (sticker) => `
+                  <article class="tp-sticker-card">
+                    <img src="${escapeAttribute(sticker.url)}" alt="${escapeAttribute(
+                      sticker.note || '表情包',
+                    )}" />
+                    <p>${escapeHtml(sticker.note || '未添加注释')}</p>
+                    <small>${
+                      sticker.ownerId ? `${escapeHtml(contactName(sticker.ownerId))}专属` : '所有角色可用'
+                    }</small>
+                    <button type="button" data-tp-action="delete-sticker" data-tp-sticker-id="${escapeAttribute(
+                      sticker.id,
+                    )}" aria-label="删除表情包">×</button>
+                  </article>
+                `,
+              )
+              .join('')}</div>`
+          : `<div class="tp-empty tp-empty--gallery"><span>☺</span><strong>还没有表情包</strong><p>上传后写清楚适用语气，手机 AI 就能按注释选择。</p></div>`
+      }
+    `;
+  }
+
+  function personalGalleryMarkup(state) {
+    return `
+      <div class="tp-personal-galleries">
+        ${state.contacts
+          .map((contact) => {
+            const items = state.gallery.filter((item) => item.authorId === contact.id);
+            return `
+              <details class="tp-personal-gallery">
+                <summary>
+                  ${contactAvatarMarkup(contact, 'small')}
+                  <span><strong>${escapeHtml(contact.name)}的专属图库</strong><small>${items.length} 张图片</small></span>
+                  <b>⌄</b>
+                </summary>
+                <div>
+                  <label class="tp-secondary-button tp-upload-button">${iconMarkup('upload')} 上传到专属图库
+                    <input hidden multiple type="file" accept="image/*" data-tp-gallery-upload data-tp-contact-id="${escapeAttribute(
+                      contact.id,
+                    )}" />
+                  </label>
+                  ${galleryCollectionMarkup(items, '可从角色主页的“编辑”中上传，也可以让 AI 生成。')}
+                </div>
+              </details>
+            `;
+          })
+          .join('')}
+      </div>
+    `;
+  }
+
+  function galleryMarkup() {
+    const state = getChatState();
+    const aiItems = state.gallery.filter((item) => item.source !== 'upload');
+    const uploadedItems = state.gallery.filter((item) => item.source === 'upload');
+    const body =
+      ui.galleryTab === 'upload'
+        ? `
+          <label class="tp-secondary-button tp-full-button tp-upload-button">${iconMarkup(
+            'upload',
+          )} 从本地上传照片<input hidden multiple type="file" accept="image/*" data-tp-gallery-upload /></label>
+          ${galleryCollectionMarkup(uploadedItems, '玩家从本地上传的图片会保存在这里。')}
+        `
+        : ui.galleryTab === 'stickers'
+          ? stickerGalleryMarkup(state)
+          : ui.galleryTab === 'people'
+            ? personalGalleryMarkup(state)
+            : galleryCollectionMarkup(aiItems, '手机 AI 输出完整 IMAGE 标记后，生图任务会出现在这里。');
+    return `
+      <section class="tp-screen tp-page-screen">
+        ${genericHeader('图库', '图片、专属图库和表情包分开保存')}
+        <main class="tp-page-scroll">
+          <nav class="tp-gallery-tabs" aria-label="图库分类">
+            ${[
+              ['ai', 'AI 图册'],
+              ['upload', '上传图册'],
+              ['stickers', '表情包'],
+              ['people', '专属图库'],
+            ]
+              .map(
+                ([id, label]) =>
+                  `<button class="${ui.galleryTab === id ? 'is-active' : ''}" type="button" data-tp-action="gallery-tab" data-tp-gallery-tab="${id}">${label}</button>`,
+              )
+              .join('')}
+          </nav>
+          ${body}
+        </main>
+      </section>
+    `;
+  }
+
+  function supportedProfilesMarkup(selectedId) {
+    const context = getContext();
+    let profiles = [];
+    try {
+      profiles = context?.ConnectionManagerRequestService?.getSupportedProfiles?.() || [];
+    } catch {
+      profiles = [];
+    }
+
+    return `
+      <option value="">请选择酒馆连接预设</option>
+      ${profiles
+        .map(
+          (profile) =>
+            `<option value="${escapeAttribute(profile.id)}" ${
+              profile.id === selectedId ? 'selected' : ''
+            }>${escapeHtml(profile.name)}</option>`,
+        )
+        .join('')}
+    `;
+  }
+
+  function aboutMarkup() {
+    const settings = getGlobalSettings();
+    return `
+      <section class="tp-screen tp-page-screen">
+        ${genericHeader('关于', `酒馆小手机 ${VERSION}`)}
+        <main class="tp-page-scroll tp-settings">
+          ${settingsSection(
+            'api',
+            '接口',
+            '手机主 AI 与生图 AI 独立连接',
+            apiSettingsMarkup(settings),
+          )}
+          ${settingsSection('appearance', '外观', '主题和强调色', appearanceSettingsMarkup(settings))}
+          ${settingsSection('regex', '正则', '内置规则可以关闭、修改或删除', regexSettingsMarkup(settings))}
+          ${settingsSection('presets', '预设', '角色行动判断与手机规则', presetSettingsMarkup(settings))}
+          ${settingsSection(
+            'image-book',
+            '生图世界书',
+            '界面编辑纯文本，文件使用 JSON',
+            imageBookMarkup(settings),
+          )}
+          ${settingsSection('context', '上下文', '正文条数与小总结发送方式', contextSettingsMarkup(settings))}
+
+          <div class="tp-version-card">
+            <span>TP</span>
+            <p><strong>酒馆小手机</strong><small>版本 ${VERSION} · 独立 API 联动原型</small></p>
+          </div>
+        </main>
+      </section>
+    `;
+  }
+
+  function settingsSection(id, title, subtitle, content, open = false) {
+    return `
+      <details class="tp-settings-section" ${open || ui.settingsOpen === id ? 'open' : ''}>
+        <summary data-tp-action="toggle-settings-section" data-tp-section-id="${escapeAttribute(
+          id,
+        )}"><span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(
+          subtitle,
+        )}</small></span><b>⌄</b></summary>
+        <div class="tp-settings-section__body" data-tp-settings-section="${escapeAttribute(id)}">${content}</div>
+      </details>
+    `;
+  }
+
+  function apiSettingsMarkup(settings) {
+    const phone = settings.phoneApi;
+    const image = settings.imageApi;
+    const imageGeneration = settings.imageGeneration;
+    return `
+      <div class="tp-setting-group">
+        <div class="tp-setting-title"><span><strong>手机主 AI</strong><small>统筹全部角色消息、动态和生图判断</small></span>
+          <label class="tp-switch"><input type="checkbox" data-tp-global-path="phoneApi.enabled" ${
+            phone.enabled ? 'checked' : ''
+          } /><span></span></label>
+        </div>
+        <label class="tp-field tp-field--compact">
+          <span>连接方式</span>
+          <select data-tp-global-path="phoneApi.transport">
+            <option value="profile" ${phone.transport === 'profile' ? 'selected' : ''}>酒馆连接预设（推荐）</option>
+            <option value="custom" ${phone.transport === 'custom' ? 'selected' : ''}>自定义 OpenAI 兼容接口</option>
+          </select>
+        </label>
+        ${
+          phone.transport === 'profile'
+            ? `<label class="tp-field tp-field--compact"><span>连接预设</span><select data-tp-global-path="phoneApi.profileId">${supportedProfilesMarkup(
+                phone.profileId,
+              )}</select></label>`
+            : `
+              ${textField('API 地址', 'phoneApi.url', phone.url, 'https://example.com/v1')}
+              ${secretField('手机 API 密钥', 'phone', '仅保存在当前浏览器页面，关闭后需要重新填写')}
+              <label class="tp-field tp-field--compact"><span>模型名称</span>
+                <input list="tp-phone-model-list" data-tp-global-path="phoneApi.model" value="${escapeAttribute(
+                  phone.model,
+                )}" placeholder="先点击“获取模型”或直接填写" />
+                <datalist id="tp-phone-model-list">${(phone.models || [])
+                  .map((model) => `<option value="${escapeAttribute(model)}"></option>`)
+                  .join('')}</datalist>
+              </label>
+            `
+        }
+        <div class="tp-two-fields">
+          ${numberField('最大输出 Token', 'phoneApi.maxTokens', phone.maxTokens, 256, 30000)}
+          ${numberField('温度', 'phoneApi.temperature', phone.temperature, 0, 2, 0.1)}
+        </div>
+        <label class="tp-check-row"><input type="checkbox" data-tp-global-path="phoneApi.autoObserve" ${
+          phone.autoObserve ? 'checked' : ''
+        } /><span><strong>正文结束后自动观察</strong><small>不会阻塞正文显示；失败时也不影响主聊天。</small></span></label>
+        <div class="tp-connection-actions">
+          ${
+            phone.transport === 'custom'
+              ? '<button class="tp-secondary-button" type="button" data-tp-action="fetch-phone-models">获取模型</button>'
+              : ''
+          }
+          <button class="tp-primary-button" type="button" data-tp-action="connect-phone-api">连接</button>
+          <button class="tp-secondary-button" type="button" data-tp-action="test-phone-api">测试</button>
+          <span class="${phone.connected ? 'is-connected' : ''}">${phone.connected ? '已连接' : '未连接'}</span>
+        </div>
+      </div>
+
+      <div class="tp-setting-divider"></div>
+
+      <div class="tp-setting-group">
+        <div class="tp-setting-title"><span><strong>AI 生图总开关</strong><small>同时控制世界书、自动标记和生图模型</small></span>
+          <label class="tp-switch"><input type="checkbox" data-tp-global-path="imageGeneration.enabled" ${
+            imageGeneration.enabled ? 'checked' : ''
+          } /><span></span></label>
+        </div>
+        <div class="tp-inline-note">${
+          imageGeneration.enabled
+            ? '已启用：手机主 AI 会接收生图世界书，并可输出完整 IMAGE 标记。'
+            : '已关闭：不会发送生图世界书，也不会请求任何生图模型。'
+        }</div>
+        <label class="tp-field tp-field--compact">
+          <span>生图接口</span>
+          <select data-tp-global-path="imageApi.transport">
+            <option value="builtin" ${image.transport === 'builtin' ? 'selected' : ''}>酒馆内置生图</option>
+            <option value="nai" ${image.transport === 'nai' ? 'selected' : ''}>NovelAI（NAI）</option>
+            <option value="comfyui" ${image.transport === 'comfyui' ? 'selected' : ''}>本地 ComfyUI</option>
+            <option value="banana" ${image.transport === 'banana' ? 'selected' : ''}>Nano Banana / Gemini Image</option>
+            <option value="openai" ${
+              image.transport === 'openai' || image.transport === 'custom' ? 'selected' : ''
+            }>GPT Image / OpenAI Images</option>
+          </select>
+        </label>
+        ${imageProviderFields(image)}
+        <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoAfterStory" ${
+          imageGeneration.autoAfterStory ? 'checked' : ''
+        } /><span><strong>正文结束后自动判断生图</strong><small>没有完整标记时不会调用生图。</small></span></label>
+        <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoContactArt" ${
+          imageGeneration.autoContactArt ? 'checked' : ''
+        } /><span><strong>新角色自动补全头像和背景</strong><small>第一次识别到新角色后请求主 AI 编写专属提示词。</small></span></label>
+        <button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="test-image-tag">测试标记</button>
+      </div>
+    `;
+  }
+
+  function imageProviderFields(image) {
+    if (image.transport === 'builtin') {
+      return `<div class="tp-inline-note">调用 SillyTavern 已配置的 Image Generation。酒馆内部使用 NAI 或 ComfyUI 时，小手机会沿用该连接。</div>`;
+    }
+    if (image.transport === 'comfyui') {
+      return `
+        ${textField('ComfyUI 地址', 'imageApi.url', image.url, 'http://127.0.0.1:8188')}
+        <label class="tp-field"><span><strong>API 工作流 JSON</strong><small>在 ComfyUI 导出 API 格式，把提示词位置写成 {{prompt}}。</small></span><textarea class="tp-code-editor" data-tp-global-path="imageApi.comfyWorkflow">${escapeHtml(
+          image.comfyWorkflow || '',
+        )}</textarea></label>
+      `;
+    }
+    if (image.transport === 'nai') {
+      return `
+        ${textField('NAI 接口地址', 'imageApi.url', image.url, 'https://image.novelai.net')}
+        ${secretField('NAI 密钥', 'image', '仅保存在当前浏览器页面')}
+        ${textField('NAI 模型', 'imageApi.model', image.model, 'nai-diffusion-4-5-full')}
+        <div class="tp-two-fields">
+          ${textField('图片尺寸', 'imageApi.size', image.size, '832x1216')}
+          ${numberField('采样步数', 'imageApi.naiSteps', image.naiSteps, 1, 50)}
+        </div>
+        ${textField('反向提示词', 'imageApi.negativePrompt', image.negativePrompt, 'lowres, bad anatomy')}
+      `;
+    }
+    if (image.transport === 'banana') {
+      return `
+        ${textField('Gemini API 地址', 'imageApi.url', image.url, 'https://generativelanguage.googleapis.com/v1beta')}
+        ${secretField('Gemini API 密钥', 'image', '仅保存在当前浏览器页面')}
+        ${textField('图像模型', 'imageApi.model', image.model, 'gemini-3.1-flash-image')}
+        ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
+      `;
+    }
+    return `
+      ${textField('OpenAI 兼容地址', 'imageApi.url', image.url, 'https://api.openai.com/v1')}
+      ${secretField('生图 API 密钥', 'image', '仅保存在当前浏览器页面')}
+      ${textField('生图模型', 'imageApi.model', image.model, 'gpt-image-2')}
+      ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
+    `;
+  }
+
+  function appearanceSettingsMarkup(settings) {
+    return `
+      <label class="tp-field tp-field--compact"><span>手机主题</span>
+        <select data-tp-global-path="theme">
+          <option value="midnight" ${settings.theme === 'midnight' ? 'selected' : ''}>极夜黑</option>
+          <option value="mist" ${settings.theme === 'mist' ? 'selected' : ''}>雾蓝灰</option>
+          <option value="paper" ${settings.theme === 'paper' ? 'selected' : ''}>柔纸白</option>
+          <option value="lavender" ${settings.theme === 'lavender' ? 'selected' : ''}>淡紫雾</option>
+          <option value="forest" ${settings.theme === 'forest' ? 'selected' : ''}>松林绿</option>
+          <option value="sunset" ${settings.theme === 'sunset' ? 'selected' : ''}>暖暮橙</option>
+        </select>
+      </label>
+      <label class="tp-field tp-field--compact"><span>强调色</span>
+        <select data-tp-global-path="accent">
+          <option value="blue" ${settings.accent === 'blue' ? 'selected' : ''}>QQ 蓝</option>
+          <option value="violet" ${settings.accent === 'violet' ? 'selected' : ''}>暮光紫</option>
+          <option value="rose" ${settings.accent === 'rose' ? 'selected' : ''}>晚霞粉</option>
+          <option value="cyan" ${settings.accent === 'cyan' ? 'selected' : ''}>清透青</option>
+          <option value="green" ${settings.accent === 'green' ? 'selected' : ''}>薄荷绿</option>
+          <option value="orange" ${settings.accent === 'orange' ? 'selected' : ''}>日落橙</option>
+        </select>
+      </label>
+      <label class="tp-field tp-field--compact"><span>美化样式</span>
+        <select data-tp-global-path="visualStyle">
+          <option value="classic" ${settings.visualStyle === 'classic' ? 'selected' : ''}>简约原生</option>
+          <option value="glass" ${settings.visualStyle === 'glass' ? 'selected' : ''}>磨砂玻璃</option>
+          <option value="soft" ${settings.visualStyle === 'soft' ? 'selected' : ''}>柔和卡片</option>
+        </select>
+      </label>
+      <div class="tp-wallpaper-setting">
+        <div class="tp-wallpaper-preview ${settings.wallpaper ? 'has-image' : ''}" ${
+          settings.wallpaper
+            ? `style="background-image:url('${escapeAttribute(settings.wallpaper)}')"`
+            : ''
+        }><span>${settings.wallpaper ? '当前壁纸' : '未导入自定义壁纸'}</span></div>
+        <div>
+          <label class="tp-secondary-button">${iconMarkup('wallpaper')} 选择壁纸
+            <input hidden type="file" accept="image/*" data-tp-wallpaper-upload />
+          </label>
+          ${
+            settings.wallpaper
+              ? '<button class="tp-text-button" type="button" data-tp-action="clear-wallpaper">移除壁纸</button>'
+              : ''
+          }
+        </div>
+      </div>
+      <div class="tp-theme-dots"><span></span><span></span><span></span><span></span></div>
+    `;
+  }
+
+  function regexSettingsMarkup(settings) {
+    return `
+      <div class="tp-config-list">
+        ${settings.regexRules
+          .map(
+            (rule) => `
+              <article class="tp-config-row">
+                <label class="tp-switch"><input type="checkbox" data-tp-action="toggle-regex" data-tp-regex-id="${escapeAttribute(
+                  rule.id,
+                )}" ${rule.enabled ? 'checked' : ''} /><span></span></label>
+                <button type="button" data-tp-action="edit-regex" data-tp-regex-id="${escapeAttribute(
+                  rule.id,
+                )}"><strong>${escapeHtml(rule.name)}</strong><small>${escapeHtml(
+                  rule.kind === 'fold' ? '折叠模块' : rule.pattern,
+                )}</small></button>
+                <button class="tp-icon-danger" type="button" data-tp-action="delete-regex" data-tp-regex-id="${escapeAttribute(
+                  rule.id,
+                )}" aria-label="删除正则">×</button>
+              </article>
+            `,
+          )
+          .join('')}
+      </div>
+      <button class="tp-secondary-button tp-full-button" type="button" data-tp-action="add-regex">＋ 新增正则</button>
+    `;
+  }
+
+  function presetSettingsMarkup(settings) {
+    return `
+      <div class="tp-settings-tools" aria-label="预设文件操作">
+        <label title="载入预设" aria-label="载入预设">${iconMarkup('import')}<input hidden type="file" accept="application/json,.json" data-tp-import-presets /></label>
+        <button type="button" title="导出预设" aria-label="导出预设" data-tp-action="export-presets">${iconMarkup(
+          'export',
+        )}</button>
+        <span>预设中的规则会真实发送给手机主 AI，并且都可以单独修改。</span>
+      </div>
+      <div class="tp-config-list">
+        ${settings.presets
+          .map(
+            (preset) => `
+              <article class="tp-config-row">
+                <label class="tp-switch"><input type="checkbox" data-tp-action="toggle-preset" data-tp-preset-id="${escapeAttribute(
+                  preset.id,
+                )}" ${preset.enabled ? 'checked' : ''} /><span></span></label>
+                <button type="button" data-tp-action="edit-preset" data-tp-preset-id="${escapeAttribute(
+                  preset.id,
+                )}"><strong>${escapeHtml(preset.name)}</strong><small>${escapeHtml(
+                  preset.content.slice(0, 46),
+                )}${preset.content.length > 46 ? '…' : ''}</small></button>
+                <button class="tp-icon-danger" type="button" data-tp-action="delete-preset" data-tp-preset-id="${escapeAttribute(
+                  preset.id,
+                )}" aria-label="删除预设">×</button>
+              </article>
+            `,
+          )
+          .join('')}
+      </div>
+      <button class="tp-secondary-button tp-full-button" type="button" data-tp-action="add-preset">＋ 新增规则</button>
+    `;
+  }
+
+  function imageBookMarkup(settings) {
+    return `
+      <label class="tp-field">
+        <span><strong>默认生图世界书</strong><small>${
+          settings.imageGeneration.enabled
+            ? '总开关已启用，启用的条目会发送给手机主 AI。'
+            : '总开关已关闭，这份世界书不会占用 Token。'
+        }</small></span>
+        <textarea class="tp-code-editor tp-code-editor--large" data-tp-image-worldbook-text>${escapeHtml(
+          imageWorldBookText(settings.imageWorldBook),
+        )}</textarea>
+      </label>
+      <div class="tp-settings-tools tp-settings-tools--center" aria-label="生图世界书文件操作">
+        <label title="载入生图世界书" aria-label="载入生图世界书">${iconMarkup('import')}<input hidden type="file" accept="application/json,.json" data-tp-import-image-book /></label>
+        <button type="button" title="保存生图世界书" aria-label="保存生图世界书" data-tp-action="save-image-book">${iconMarkup(
+          'save',
+        )}</button>
+        <button type="button" title="导出生图世界书" aria-label="导出生图世界书" data-tp-action="export-image-book">${iconMarkup(
+          'export',
+        )}</button>
+      </div>
+      <div class="tp-inline-note">完整生图标记固定为 <strong>[IMAGE]...[/IMAGE]</strong>。只有检测到完整标记时，提示词才会送往生图模块。</div>
+    `;
+  }
+
+  function contextSettingsMarkup(settings) {
+    return `
+      <label class="tp-field tp-field--compact"><span><strong>发送最近几条正文</strong><small>小总结会另外附带，不计入这里。</small></span>
+        <input type="number" min="1" max="50" step="1" data-tp-global-path="contextTurns" value="${escapeAttribute(
+          settings.contextTurns,
+        )}" />
+      </label>
+      <div class="tp-inline-note">
+        当前共有 <strong>${getChatState().summaries.length}</strong> 份小总结；只有填写正文的摘要才会发送。
+      </div>
+      <label class="tp-check-row"><input type="checkbox" checked disabled /><span><strong>正文联动折叠</strong><small>手机内容绑定到用户下一条正文，并在消息下方显示折叠卡片。</small></span></label>
+    `;
+  }
+
+  function textField(label, path, value, placeholder = '') {
+    return `<label class="tp-field tp-field--compact"><span>${escapeHtml(
+      label,
+    )}</span><input data-tp-global-path="${escapeAttribute(path)}" value="${escapeAttribute(
+      value,
+    )}" placeholder="${escapeAttribute(placeholder)}" /></label>`;
+  }
+
+  function numberField(label, path, value, min, max, step = 1) {
+    return `<label class="tp-field tp-field--compact"><span>${escapeHtml(
+      label,
+    )}</span><input type="number" data-tp-global-path="${escapeAttribute(path)}" value="${escapeAttribute(
+      value,
+    )}" min="${min}" max="${max}" step="${step}" /></label>`;
+  }
+
+  function secretField(label, kind, help) {
+    const hasSecret = Boolean(getSessionSecret(kind));
+    return `<label class="tp-field tp-field--compact"><span>${escapeHtml(
+      label,
+    )}<small>${escapeHtml(help)}</small></span><input type="password" data-tp-api-secret="${escapeAttribute(
+      kind,
+    )}" value="${hasSecret ? '••••••••••••' : ''}" placeholder="sk-…" autocomplete="off" /></label>`;
+  }
+
+  function render(root = document.getElementById(ROOT_ID)) {
+    if (!root) return;
+    const settings = getGlobalSettings();
+    root.dataset.tpTheme = settings.theme;
+    root.dataset.tpAccent = settings.accent;
+    root.dataset.tpVisualStyle = settings.visualStyle || 'classic';
+    root.style.setProperty(
+      '--tp-wallpaper-image',
+      settings.wallpaper ? `url("${String(settings.wallpaper).replaceAll('"', '%22')}")` : 'none',
+    );
+    const stage = root.querySelector('[data-tp-stage]');
+    if (!stage) return;
+
+    if (ui.view === 'communication') {
+      if (ui.contactProfileId) stage.innerHTML = contactProfileMarkup(ui.contactProfileId);
+      else if (ui.activeContactId) stage.innerHTML = threadMarkup(ui.activeContactId);
+      else if (ui.activeGroupId) stage.innerHTML = groupThreadMarkup(ui.activeGroupId);
+      else stage.innerHTML = communicationMarkup();
+    } else if (ui.view === 'summary') {
+      stage.innerHTML = summaryMarkup();
+    } else if (ui.view === 'gallery') {
+      stage.innerHTML = galleryMarkup();
+    } else if (ui.view === 'about') {
+      stage.innerHTML = aboutMarkup();
+    } else {
+      stage.innerHTML = homeMarkup();
+    }
+
+    requestAnimationFrame(() => {
+      const messages = root.querySelector('[data-tp-thread-messages]');
+      if (messages) messages.scrollTop = messages.scrollHeight;
+    });
+  }
+
+  function updateClock(root) {
+    const clock = root.querySelector('[data-tp-clock]');
+    if (clock) clock.textContent = nowTime();
+  }
+
+  function openPhone(root) {
+    root.classList.add('tp-root--open');
+    root.querySelector('.tp-phone')?.setAttribute('aria-hidden', 'false');
+    render(root);
+  }
+
+  function closePhone(root) {
+    root.classList.remove('tp-root--open');
+    root.querySelector('.tp-phone')?.setAttribute('aria-hidden', 'true');
+    closeModal(root);
+  }
+
+  function showToast(root, message, type = 'info') {
+    const toast = root.querySelector('[data-tp-toast]');
+    if (!toast) return;
+    window.clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.dataset.type = type;
+    toast.classList.add('is-visible');
+    toastTimer = window.setTimeout(() => toast.classList.remove('is-visible'), 3600);
+  }
+
+  function formatDate(value) {
+    const date = new Date(value);
+    if (Number.isNaN(date.valueOf())) return String(value || '');
+    return new Intl.DateTimeFormat('zh-CN', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(date);
+  }
+
+  function modalShell(title, subtitle, body, saveAction, saveLabel = '保存') {
+    return `
+      <form method="dialog" class="tp-modal-card" data-tp-modal-form>
+        <header><span><strong>${escapeHtml(title)}</strong><small>${escapeHtml(
+          subtitle,
+        )}</small></span><button type="button" data-tp-action="close-modal">×</button></header>
+        <div class="tp-modal-content">${body}</div>
+        <footer><button type="button" class="tp-secondary-button" data-tp-action="close-modal">取消</button><button type="button" class="tp-primary-button" data-tp-action="${escapeAttribute(
+          saveAction,
+        )}">${escapeHtml(saveLabel)}</button></footer>
+      </form>
+    `;
+  }
+
+  function openModal(root, type, id = null) {
+    const modal = root.querySelector('[data-tp-modal]');
+    const body = root.querySelector('[data-tp-modal-body]');
+    if (!modal || !body) return;
+    ui.modal = { type, id, uploads: {} };
+
+    if (type === 'profile') {
+      const profile = getGlobalSettings().profile;
+      body.innerHTML = modalShell(
+        '编辑个人资料',
+        '显示在通讯左上角',
+        `
+          ${modalInput('昵称', 'tp-modal-profile-name', profile.name)}
+          ${modalInput('自己的 ID', 'tp-modal-profile-id', profile.id)}
+          ${modalInput('个性签名', 'tp-modal-profile-signature', profile.signature || '', '角色可以在正文中读到')}
+          ${modalImageUpload('头像', 'avatar', profile.avatar)}
+        `,
+        'save-profile',
+      );
+    } else if (type === 'contact') {
+      const contact = contactById(id);
+      body.innerHTML = modalShell(
+        contact ? '编辑角色主页' : '新增联系人',
+        contact ? '资料、头像、背景墙和专属图库都在这里管理' : '没有图片时会自动显示名字首字',
+        `
+          ${modalInput('角色名称', 'tp-modal-contact-name', contact?.name || '')}
+          ${modalInput('角色公开 ID', 'tp-modal-contact-public-id', contact?.publicId || '', '例如 SY-0721')}
+          ${modalInput('玩家备注', 'tp-modal-contact-remark', contact?.remark || '', '只有玩家修改，AI 不会更改')}
+          ${modalInput('个性签名', 'tp-modal-contact-signature', contact?.signature || '', '显示在角色主页')}
+          <label class="tp-field tp-field--compact"><span>默认背景墙样式</span>
+            <select id="tp-modal-contact-wall">
+              ${[
+                ['aurora', '极光晕染'],
+                ['ocean', '海雾蓝'],
+                ['dusk', '落日晚霞'],
+                ['forest', '松林雾'],
+                ['mono', '黑白留白'],
+              ]
+                .map(
+                  ([value, label]) =>
+                    `<option value="${value}" ${
+                      (contact?.backgroundStyle || 'aurora') === value ? 'selected' : ''
+                    }>${label}</option>`,
+                )
+                .join('')}
+            </select>
+          </label>
+          <button class="tp-secondary-button tp-full-button" type="button" data-tp-action="shuffle-contact-wall">${iconMarkup(
+            'shuffle',
+          )} 随机换一个默认背景</button>
+          ${modalImageUpload('角色头像', 'avatar', contact?.avatar || '')}
+          ${modalImageUpload('背景墙图片', 'background', contact?.background || '')}
+          ${
+            contact
+              ? `<div class="tp-profile-edit-tools">
+                  <button type="button" data-tp-action="modal-generate-contact-art" data-tp-art-kind="avatar" data-tp-contact-id="${escapeAttribute(
+                    contact.id,
+                  )}">${iconMarkup('appearance')}<span>AI 头像</span></button>
+                  <button type="button" data-tp-action="modal-generate-contact-art" data-tp-art-kind="background" data-tp-contact-id="${escapeAttribute(
+                    contact.id,
+                  )}">${iconMarkup('wallpaper')}<span>AI 背景</span></button>
+                  <label>${iconMarkup('gallery')}<span>专属图库</span><input hidden multiple type="file" accept="image/*" data-tp-gallery-upload data-tp-contact-id="${escapeAttribute(
+                    contact.id,
+                  )}" /></label>
+                  <button type="button" data-tp-action="modal-choose-contact-background" data-tp-contact-id="${escapeAttribute(
+                    contact.id,
+                  )}">${iconMarkup('shuffle')}<span>AI 选背景</span></button>
+                </div>`
+              : ''
+          }
+        `,
+        'save-contact',
+        contact ? '保存' : '添加',
+      );
+    } else if (type === 'group') {
+      body.innerHTML = modalShell(
+        '新增群聊',
+        '旁观群聊中 user 无法发言，角色也不知道 user 能查看',
+        `
+          ${modalInput('群聊名称', 'tp-modal-group-name', '')}
+          <label class="tp-field tp-field--compact"><span>群聊类型</span><select id="tp-modal-group-type">
+            <option value="user">玩家主动创建</option>
+            <option value="system">系统创建并拉入 user</option>
+            <option value="observer">旁观模式（user 不在群内）</option>
+          </select></label>
+          <fieldset class="tp-member-picker"><legend>选择群成员</legend>
+            ${getChatState().contacts
+              .map(
+                (contact) =>
+                  `<label><input type="checkbox" data-tp-group-member="${escapeAttribute(
+                    contact.id,
+                  )}" />${contactAvatarMarkup(contact, 'tiny')}<span>${escapeHtml(contact.name)}</span></label>`,
+              )
+              .join('')}
+          </fieldset>
+          ${modalImageUpload('群头像', 'avatar', '')}
+        `,
+        'save-group',
+        '创建',
+      );
+    } else if (type === 'sticker') {
+      body.innerHTML = modalShell(
+        '新增表情包',
+        '注释会帮助手机 AI 判断什么时候适合使用',
+        `
+          ${modalImageUpload('表情包图片', 'sticker', '')}
+          ${modalInput('表情包注释', 'tp-modal-sticker-note', '', '例如：无语地盯着对方，适合轻微吐槽')}
+          <label class="tp-field tp-field--compact"><span>使用范围</span>
+            <select id="tp-modal-sticker-owner">
+              <option value="">所有角色都可以使用</option>
+              ${getChatState().contacts
+                .map(
+                  (contact) =>
+                    `<option value="${escapeAttribute(contact.id)}">${escapeHtml(
+                      contact.name,
+                    )}专属</option>`,
+                )
+                .join('')}
+            </select>
+          </label>
+        `,
+        'save-sticker',
+        '保存表情包',
+      );
+    } else if (type === 'preset') {
+      const preset = getGlobalSettings().presets.find((item) => item.id === id);
+      body.innerHTML = modalShell(
+        preset ? '编辑预设规则' : '新增预设规则',
+        '每条规则都有独立配置窗口',
+        `
+          ${modalInput('规则名称', 'tp-modal-preset-name', preset?.name || '')}
+          <label class="tp-field"><span>规则内容</span><textarea id="tp-modal-preset-content">${escapeHtml(
+            preset?.content || '',
+          )}</textarea></label>
+        `,
+        'save-preset',
+      );
+    } else if (type === 'regex') {
+      const rule = getGlobalSettings().regexRules.find((item) => item.id === id);
+      body.innerHTML = modalShell(
+        rule ? '编辑正则' : '新增正则',
+        '无效表达式会被自动跳过，不会阻止手机运行',
+        `
+          ${modalInput('正则名称', 'tp-modal-regex-name', rule?.name || '')}
+          ${modalInput('查找表达式', 'tp-modal-regex-pattern', rule?.pattern || '')}
+          ${modalInput('标志', 'tp-modal-regex-flags', rule?.flags || 'gi')}
+          ${modalInput('替换为', 'tp-modal-regex-replacement', rule?.replacement || '')}
+          <label class="tp-field tp-field--compact"><span>处理方式</span><select id="tp-modal-regex-kind">
+            <option value="replace" ${rule?.kind !== 'fold' ? 'selected' : ''}>文本替换／隐藏</option>
+            <option value="fold" ${rule?.kind === 'fold' ? 'selected' : ''}>折叠手机上下文</option>
+          </select></label>
+        `,
+        'save-regex',
+      );
+    }
+
+    if (!modal.open) modal.showModal();
+  }
+
+  function modalInput(label, id, value, placeholder = '') {
+    return `<label class="tp-field tp-field--compact"><span>${escapeHtml(
+      label,
+    )}</span><input id="${escapeAttribute(id)}" value="${escapeAttribute(value)}" placeholder="${escapeAttribute(
+      placeholder,
+    )}" /></label>`;
+  }
+
+  function modalImageUpload(label, kind, current) {
+    return `<div class="tp-modal-upload"><span>${escapeHtml(label)}</span>
+      <div data-tp-upload-preview="${escapeAttribute(kind)}">${
+        current ? `<img src="${escapeAttribute(current)}" alt="${escapeAttribute(label)}预览" />` : '<b>首字占位</b>'
+      }</div>
+      <label class="tp-secondary-button">${iconMarkup('upload')} 从本地选择图片
+        <input hidden type="file" accept="image/*" data-tp-modal-upload="${escapeAttribute(kind)}" />
+      </label>
+    </div>`;
+  }
+
+  function closeModal(root) {
+    const modal = root.querySelector('[data-tp-modal]');
+    if (modal?.open) modal.close();
+    ui.modal = null;
+  }
+
+  function readModalValue(root, id) {
+    return root.querySelector(`#${id}`)?.value?.trim() || '';
+  }
+
+  function saveProfileFromModal(root) {
+    const settings = getGlobalSettings();
+    settings.profile.name = readModalValue(root, 'tp-modal-profile-name') || '旅行者';
+    settings.profile.id = readModalValue(root, 'tp-modal-profile-id') || 'TP-10001';
+    settings.profile.signature = readModalValue(root, 'tp-modal-profile-signature');
+    if (ui.modal?.uploads?.avatar) settings.profile.avatar = ui.modal.uploads.avatar;
+    saveGlobalSettings();
+    closeModal(root);
+    render(root);
+    showToast(root, '个人资料已保存');
+  }
+
+  function saveContactFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-contact-name');
+    if (!name) {
+      showToast(root, '请先填写角色名称', 'error');
+      return;
+    }
+    const state = getChatState();
+    const existing = contactById(ui.modal?.id);
+    let savedId = existing?.id || '';
+    const signature = readModalValue(root, 'tp-modal-contact-signature');
+    const publicId = readModalValue(root, 'tp-modal-contact-public-id');
+    const remark = readModalValue(root, 'tp-modal-contact-remark');
+    const backgroundStyle = root.querySelector('#tp-modal-contact-wall')?.value || 'aurora';
+    const uploadedAvatar = ui.modal?.uploads?.avatar || '';
+    const uploadedBackground = ui.modal?.uploads?.background || '';
+    if (existing) {
+      existing.name = name;
+      existing.initial = name.slice(0, 1);
+      existing.signature = signature;
+      existing.publicId = publicId || existing.publicId;
+      existing.remark = remark;
+      existing.backgroundStyle = backgroundStyle;
+      if (uploadedAvatar) existing.avatar = uploadedAvatar;
+      if (uploadedBackground) existing.background = uploadedBackground;
+    } else {
+      const id = makeId('contact');
+      savedId = id;
+      state.contacts.push({
+        id,
+        name,
+        initial: name.slice(0, 1),
+        color: ['#536fa8', '#6d557f', '#517b70', '#98636a'][state.contacts.length % 4],
+        signature,
+        publicId: publicId || `ID-${String(Date.now()).slice(-6)}`,
+        remark,
+        avatar: uploadedAvatar,
+        background: uploadedBackground,
+        backgroundStyle,
+        needsIdentityArt: !uploadedAvatar,
+      });
+      state.threads[id] = { messages: [] };
+    }
+    saveChatState();
+    closeModal(root);
+    render(root);
+    showToast(root, existing ? `已更新“${name}”` : `已添加联系人“${name}”`);
+    const settings = getGlobalSettings();
+    if (
+      !existing &&
+      settings.phoneApi.enabled &&
+      settings.imageGeneration.enabled &&
+      settings.imageGeneration.autoContactArt
+    ) {
+      window.setTimeout(async () => {
+        await runCoordinator(root, 'contact-art', { contactId: savedId, artKind: 'avatar' });
+        await runCoordinator(root, 'contact-art', { contactId: savedId, artKind: 'background' });
+      }, 80);
+    }
+  }
+
+  function saveGroupFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-group-name');
+    const memberIds = [...root.querySelectorAll('[data-tp-group-member]:checked')].map(
+      (input) => input.dataset.tpGroupMember,
+    );
+    if (!name || memberIds.length < 2) {
+      showToast(root, '请填写群聊名称，并至少选择两位角色', 'error');
+      return;
+    }
+    const state = getChatState();
+    const id = makeId('group');
+    const type = root.querySelector('#tp-modal-group-type')?.value || 'user';
+    state.groups.push({
+      id,
+      name,
+      initial: name.slice(0, 1),
+      color: ['#536fa8', '#6d557f', '#517b70', '#98636a'][state.groups.length % 4],
+      type,
+      memberIds,
+      signature: type === 'observer' ? '旁观模式 · 群成员不知道你能看见' : `${memberIds.length} 位角色`,
+      avatar: ui.modal?.uploads?.avatar || '',
+    });
+    state.threads[id] = { messages: [] };
+    saveChatState();
+    closeModal(root);
+    ui.activeGroupId = id;
+    render(root);
+    showToast(root, `群聊“${name}”已创建`);
+  }
+
+  function saveStickerFromModal(root) {
+    const url = ui.modal?.uploads?.sticker || '';
+    const note = readModalValue(root, 'tp-modal-sticker-note');
+    if (!url || !note) {
+      showToast(root, '请选择表情包图片并填写注释', 'error');
+      return;
+    }
+    getChatState().stickers.unshift({
+      id: makeId('sticker'),
+      url,
+      note,
+      ownerId: root.querySelector('#tp-modal-sticker-owner')?.value || '',
+      createdAt: new Date().toISOString(),
+    });
+    saveChatState();
+    closeModal(root);
+    render(root);
+    showToast(root, '表情包已保存，手机 AI 可以按注释选择');
+  }
+
+  function savePresetFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-preset-name');
+    const content = readModalValue(root, 'tp-modal-preset-content');
+    if (!name || !content) {
+      showToast(root, '规则名称和内容都不能为空', 'error');
+      return;
+    }
+    const settings = getGlobalSettings();
+    const existing = settings.presets.find((item) => item.id === ui.modal?.id);
+    if (existing) {
+      existing.name = name;
+      existing.content = content;
+    } else {
+      settings.presets.push({ id: makeId('preset'), name, content, enabled: true });
+    }
+    saveGlobalSettings();
+    closeModal(root);
+    render(root);
+  }
+
+  function saveRegexFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-regex-name');
+    const pattern = readModalValue(root, 'tp-modal-regex-pattern');
+    if (!name || !pattern) {
+      showToast(root, '正则名称和查找表达式不能为空', 'error');
+      return;
+    }
+    const flags = readModalValue(root, 'tp-modal-regex-flags') || 'gi';
+    try {
+      new RegExp(pattern, flags);
+    } catch (error) {
+      showToast(root, `正则无效：${error.message}`, 'error');
+      return;
+    }
+    const settings = getGlobalSettings();
+    const existing = settings.regexRules.find((item) => item.id === ui.modal?.id);
+    const value = {
+      name,
+      pattern,
+      flags,
+      replacement: readModalValue(root, 'tp-modal-regex-replacement'),
+      kind: root.querySelector('#tp-modal-regex-kind')?.value || 'replace',
+      enabled: true,
+    };
+    if (existing) Object.assign(existing, value);
+    else settings.regexRules.push({ id: makeId('regex'), ...value });
+    saveGlobalSettings();
+    closeModal(root);
+    render(root);
+  }
+
+  function queueMessage(root, threadId, kind = 'contact') {
+    const state = getChatState();
+    const text = String(state.drafts[threadId] || '').trim();
+    if (!text) {
+      showToast(root, '先写一条消息', 'error');
+      return;
+    }
+    if (!state.threads[threadId]) state.threads[threadId] = { messages: [] };
+    state.threads[threadId].messages.push({
+      id: makeId('message'),
+      author: 'user',
+      text,
+      time: nowTime(),
+      status: 'queued',
+    });
+    state.drafts[threadId] = '';
+    saveChatState();
+    render(root);
+    showToast(root, kind === 'group' ? '群聊消息已进入待处理队列' : '消息已进入待处理队列');
+  }
+
+  function recallMessage(root, threadId, messageId) {
+    const message = getChatState().threads[threadId]?.messages?.find((item) => item.id === messageId);
+    if (!message || message.author !== 'user' || message.status === 'recalled') return;
+    message.status = 'recall-queued';
+    ui.messageMenuId = '';
+    saveChatState();
+    render(root);
+    showToast(root, '撤回操作会在你选择处理方式后让角色看见');
+  }
+
+  function toggleLike(root, feedId) {
+    const state = getChatState();
+    const item = state.feed.find((entry) => entry.id === feedId);
+    if (!item) return;
+    item.likes ||= [];
+    const liked = !item.likes.includes('user');
+    item.likes = liked ? [...item.likes, 'user'] : item.likes.filter((id) => id !== 'user');
+    const existing = state.pendingLikes.find((entry) => entry.feedId === feedId);
+    if (existing) existing.liked = liked;
+    else state.pendingLikes.push({ id: makeId('like'), type: 'like', feedId, liked });
+    saveChatState();
+    render(root);
+  }
+
+  function stagePost(root) {
+    const state = getChatState();
+    const text = String(state.feedDraft || '').trim();
+    if (!text) {
+      showToast(root, '先写一点动态内容', 'error');
+      return;
+    }
+    state.feed.unshift({
+      id: makeId('feed'),
+      authorId: 'user',
+      text,
+      time: nowLabel(),
+      images: [],
+      likes: [],
+      comments: [],
+      status: 'queued',
+    });
+    state.feedDraft = '';
+    ui.feedComposerOpen = false;
+    saveChatState();
+    render(root);
+    showToast(root, '动态已进入待处理队列');
+  }
+
+  function stageComment(root, feedId) {
+    const state = getChatState();
+    const text = String(state.commentDrafts[feedId] || '').trim();
+    const item = state.feed.find((entry) => entry.id === feedId);
+    if (!text || !item) {
+      showToast(root, '先写一条评论', 'error');
+      return;
+    }
+    item.comments ||= [];
+    item.comments.push({
+      id: makeId('comment'),
+      authorId: 'user',
+      text,
+      status: 'queued',
+    });
+    state.commentDrafts[feedId] = '';
+    saveChatState();
+    render(root);
+    showToast(root, '评论已进入待处理队列');
+  }
+
+  function collectDraftBatch() {
+    const state = getChatState();
+    const messages = [];
+    for (const [threadId, thread] of Object.entries(state.threads)) {
+      for (const message of thread.messages) {
+        if (message.author === 'user' && ['queued', 'draft'].includes(message.status)) {
+          const group = groupById(threadId);
+          messages.push({
+            id: message.id,
+            type: group ? 'group-message' : 'message',
+            ...(group ? { groupId: threadId } : { contactId: threadId }),
+            text: message.text,
+          });
+        } else if (message.author === 'user' && message.status === 'recall-queued') {
+          const group = groupById(threadId);
+          messages.push({
+            id: message.id,
+            type: 'recall',
+            ...(group ? { groupId: threadId } : { contactId: threadId }),
+            text: message.text,
+          });
+        }
+      }
+    }
+    const posts = state.feed
+      .filter((item) => item.authorId === 'user' && ['queued', 'draft'].includes(item.status))
+      .map((item) => ({ id: item.id, type: 'post', text: item.text }));
+    const comments = state.feed.flatMap((item) =>
+      (item.comments || [])
+        .filter((comment) => comment.authorId === 'user' && ['queued', 'draft'].includes(comment.status))
+        .map((comment) => ({ id: comment.id, type: 'comment', feedId: item.id, text: comment.text })),
+    );
+    return [...messages, ...posts, ...comments, ...state.pendingLikes];
+  }
+
+  function markBatchSent(batch) {
+    const ids = new Set(batch.map((item) => item.id));
+    const state = getChatState();
+    for (const thread of Object.values(state.threads)) {
+      for (const message of thread.messages) {
+        if (ids.has(message.id)) {
+          message.status = message.status === 'recall-queued' ? 'recalled' : 'sent';
+        }
+      }
+    }
+    state.pendingLikes = state.pendingLikes.filter((item) => !ids.has(item.id));
+    for (const item of state.feed) {
+      if (ids.has(item.id)) item.status = 'sent';
+      for (const comment of item.comments || []) {
+        if (ids.has(comment.id)) comment.status = 'sent';
+      }
+    }
+  }
+
+  function recentStoryMessages() {
+    const context = getContext();
+    const count = Math.max(1, Math.min(50, Number(getGlobalSettings().contextTurns) || 1));
+    if (!Array.isArray(context?.chat)) return [];
+    return context.chat.slice(-count).map((message, index) => ({
+      index: context.chat.length - count + index,
+      role: message.is_user ? 'user' : 'assistant',
+      name: message.name || (message.is_user ? context.name1 : context.name2),
+      content: String(message.mes || '').slice(0, 12000),
+    }));
+  }
+
+  function recentPhoneHistory() {
+    const state = getChatState();
+    const history = [];
+    for (const contact of state.contacts) {
+      const messages = state.threads[contact.id]?.messages?.slice(-8) || [];
+      history.push({
+        contact: {
+          id: contact.id,
+          name: contact.name,
+          publicId: contact.publicId,
+          remark: contact.remark,
+          signature: contact.signature,
+          hasAvatar: Boolean(contact.avatar),
+          hasBackground: Boolean(contact.background),
+        },
+        messages: messages.map((message) => ({
+          author: message.author,
+          text: message.text,
+          status: message.status,
+        })),
+      });
+    }
+    for (const group of state.groups) {
+      history.push({
+        group: {
+          id: group.id,
+          name: group.name,
+          type: group.type,
+          memberIds: group.memberIds,
+        },
+        messages: (state.threads[group.id]?.messages || []).slice(-12).map((message) => ({
+          author: message.author,
+          authorId: message.authorId,
+          text: message.text,
+          status: message.status,
+        })),
+      });
+    }
+    return history;
+  }
+
+  function coordinatorSystemPrompt(purpose) {
+    const settings = getGlobalSettings();
+    const rules = settings.presets
+      .filter((preset) => preset.enabled)
+      .map((preset, index) => `${index + 1}. ${preset.name}：${preset.content}`)
+      .join('\n');
+    const imageBook =
+      settings.imageGeneration.enabled &&
+      (purpose !== 'story' || settings.imageGeneration.autoAfterStory)
+      ? settings.imageWorldBook.entries
+          .filter((entry) => entry.enabled)
+          .map((entry) => `【${entry.name}】${entry.content}`)
+          .join('\n')
+      : '本次任务不启用 AI 生图：不得输出任何 IMAGE 标记，也不要为头像、背景或动态请求生图。';
+    return `你是“小手机主 AI”，统一统筹所有角色的线上行动。你不是正文叙事者。
+
+当前任务：${
+      purpose === 'summary-range'
+        ? '只总结指定楼层范围，返回一份可以直接写入摘要框的精简总结'
+        : purpose === 'contact-art'
+          ? '根据角色人设为指定角色编写头像或背景墙图片提示词'
+          : purpose === 'choose-background'
+            ? '观察候选图片，为指定角色选择最符合其审美和人设的一张背景墙'
+        : purpose === 'test'
+          ? '只验证接口和格式是否正常；所有行动数组保持为空，不要生成总结或图片'
+          : '判断角色是否需要发送消息、回复、评论、发布动态或请求生图'
+    }。
+
+必须遵守的预设规则：
+${rules || '没有启用的规则。'}
+
+生图世界书：
+${imageBook}
+
+普通统筹任务必须输出一个 JSON 对象，格式如下：
+{
+  "messages": [{"contactId":"角色ID","text":"角色发给 user 的消息","stickerId":"可选的表情包ID"}],
+  "groupMessages": [{"groupId":"群聊ID","authorId":"角色ID","text":"群聊消息","stickerId":"可选的表情包ID"}],
+  "recalls": [{"contactId或groupId":"对应ID","messageId":"要撤回的角色消息ID"}],
+  "posts": [{"authorId":"角色ID","text":"动态正文"}],
+  "comments": [{"feedId":"动态ID","authorId":"角色ID","text":"评论"}],
+  "groups": [{"name":"群名","type":"system或observer","memberIds":["角色ID"]}],
+  "profileUpdates": [{"contactId":"角色ID","publicId":"极低频修改","signature":"可选","avatarGalleryId":null,"backgroundGalleryId":null}],
+  "summary": null
+}
+
+指定楼层总结任务输出：
+{"summary":"合并旧总结和新内容后的精简总结"}
+
+没有合理行动时数组必须为空。不得让不存在的角色行动。不得把解释性文字写在 JSON 外面。
+如果生图总开关已开启且确实需要图片，可以在 JSON 后额外输出一个或多个完整标签：
+[IMAGE]{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"生图提示词"}[/IMAGE]
+
+这是不可省略的传输协议：提示词只有被完整的 [IMAGE] 与 [/IMAGE] 包裹时，系统才会送往生图模块。标签不完整、prompt 为空或没有标签时绝不能触发生图。`;
+  }
+
+  function coordinatorUserPayload(purpose, extra = {}) {
+    const state = getChatState();
+    return {
+      purpose,
+      userProfile: getGlobalSettings().profile,
+      characterCard: currentCharacterCard(true),
+      contacts: state.contacts.map((contact) => ({
+        id: contact.id,
+        name: contact.name,
+        publicId: contact.publicId,
+        remark: contact.remark,
+        signature: contact.signature,
+        backgroundStyle: contact.backgroundStyle,
+        hasAvatar: Boolean(contact.avatar),
+        hasBackground: Boolean(contact.background),
+      })),
+      groups: state.groups,
+      availableStickers: state.stickers.map((sticker) => ({
+        id: sticker.id,
+        note: sticker.note,
+        ownerId: sticker.ownerId || '',
+      })),
+      historicalSummary: summaryText(state),
+      recentStory: recentStoryMessages(),
+      phoneHistory: recentPhoneHistory(),
+      currentFeed: state.feed.slice(0, 8),
+      deferredSinceLastPhoneRun: state.deferredForPhone,
+      ...extra,
+    };
+  }
+
+  function apiEndpoint(baseUrl, suffix) {
+    const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
+    if (clean.endsWith(suffix)) return clean;
+    return `${clean}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+  }
+
+  function extractResponseText(result) {
+    if (typeof result === 'string') return result;
+    if (typeof result?.content === 'string') return result.content;
+    if (typeof result?.text === 'string') return result.text;
+    if (typeof result?.message?.content === 'string') return result.message.content;
+    return '';
+  }
+
+  async function requestPhoneAi(purpose, extra = {}) {
+    const settings = getGlobalSettings().phoneApi;
+    const payload = coordinatorUserPayload(purpose, extra);
+    const visionCandidates = Array.isArray(extra.visionCandidates) ? extra.visionCandidates : [];
+    delete payload.visionCandidates;
+    const userContent = visionCandidates.length
+      ? [
+          { type: 'text', text: JSON.stringify(payload) },
+          ...visionCandidates
+            .filter((item) => item.url)
+            .map((item) => ({
+              type: 'image_url',
+              image_url: { url: item.url, detail: 'low' },
+            })),
+        ]
+      : JSON.stringify(payload);
+    const messages = [
+      { role: 'system', content: coordinatorSystemPrompt(purpose) },
+      { role: 'user', content: userContent },
+    ];
+
+    if (!settings.enabled) throw new Error('请先在“关于 → 接口”中启用手机主 AI。');
+
+    if (settings.transport === 'profile') {
+      const service = getContext()?.ConnectionManagerRequestService;
+      if (!service || !settings.profileId) throw new Error('请选择一个可用的酒馆连接预设。');
+      const result = await service.sendRequest(
+        settings.profileId,
+        messages,
+        Math.min(30000, Math.max(256, Number(settings.maxTokens) || 4096)),
+        {
+          stream: false,
+          extractData: true,
+          includePreset: true,
+          includeInstruct: true,
+        },
+        { temperature: Number(settings.temperature) || 0.8 },
+      );
+      return extractResponseText(result);
+    }
+
+    const key = getSessionSecret('phone');
+    if (!settings.url || !settings.model || !key) {
+      throw new Error('自定义手机 API 的地址、模型和本次会话密钥都必须填写。');
+    }
+
+    const response = await fetch(apiEndpoint(settings.url, '/chat/completions'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model: settings.model,
+        messages,
+        temperature: Number(settings.temperature) || 0.8,
+        max_tokens: Math.min(30000, Math.max(256, Number(settings.maxTokens) || 4096)),
+        stream: false,
+      }),
+    });
+
+    if (!response.ok) {
+      const detail = (await response.text()).slice(0, 500);
+      throw new Error(`手机 API 返回 ${response.status}：${detail}`);
+    }
+
+    const data = await response.json();
+    return String(data?.choices?.[0]?.message?.content || '');
+  }
+
+  function extractImageJobs(rawText) {
+    const jobs = [];
+    const textWithoutTags = String(rawText || '').replace(IMAGE_TAG_PATTERN, (_, content) => {
+      const value = String(content || '').trim();
+      if (!value) return '';
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed.prompt) jobs.push(parsed);
+      } catch {
+        jobs.push({ authorId: '', destination: 'gallery', prompt: value });
+      }
+      return '';
+    });
+    return { jobs, textWithoutTags };
+  }
+
+  function parseJsonLoose(text) {
+    const cleaned = applyRegexRules(text)
+      .replace(/^```(?:json)?/i, '')
+      .replace(/```$/i, '')
+      .trim();
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start < 0 || end < start) throw new Error('手机 AI 没有返回可识别的 JSON。');
+    return JSON.parse(cleaned.slice(start, end + 1));
+  }
+
+  function parseCoordinatorResponse(rawText) {
+    const { jobs, textWithoutTags } = extractImageJobs(rawText);
+    const data = parseJsonLoose(textWithoutTags);
+    return {
+      messages: Array.isArray(data.messages) ? data.messages : [],
+      groupMessages: Array.isArray(data.groupMessages) ? data.groupMessages : [],
+      recalls: Array.isArray(data.recalls) ? data.recalls : [],
+      posts: Array.isArray(data.posts) ? data.posts : [],
+      comments: Array.isArray(data.comments) ? data.comments : [],
+      groups: Array.isArray(data.groups) ? data.groups : [],
+      profileUpdates: Array.isArray(data.profileUpdates) ? data.profileUpdates : [],
+      summary: typeof data.summary === 'string' ? data.summary : null,
+      imageJobs: jobs,
+    };
+  }
+
+  function simulateCoordinator(purpose, extra) {
+    const state = getChatState();
+    const emptyResult = {
+      messages: [],
+      groupMessages: [],
+      recalls: [],
+      posts: [],
+      comments: [],
+      groups: [],
+      profileUpdates: [],
+      summary: null,
+      imageJobs: [],
+    };
+    if (purpose === 'summary-range') {
+      const contactNames = state.contacts.map((contact) => contact.name).join('、');
+      return {
+        ...emptyResult,
+        summary:
+          `第 ${extra.startFloor ?? 0} 楼到第 ${extra.endFloor ?? 0} 楼的演示摘要：当前联系人包括${contactNames}。连接真实手机主 AI 后，这里会根据指定楼层重新整理剧情。`,
+      };
+    }
+    if (purpose === 'contact-art') {
+      const contact = contactById(extra.contactId);
+      return {
+        ...emptyResult,
+        imageJobs: [
+          {
+            authorId: contact?.id || '',
+            destination: extra.artKind === 'background' ? 'background' : 'avatar',
+            prompt:
+              extra.artKind === 'background'
+                ? `${contact?.name || '角色'}会为自己选择的个人主页背景墙，符合其性格与生活环境`
+                : `${contact?.name || '角色'}会选择作为社交头像的自然照片，符合其人设与审美`,
+          },
+        ],
+      };
+    }
+    if (purpose === 'choose-background') {
+      return {
+        ...emptyResult,
+        profileUpdates: extra.visionCandidates?.[0]
+          ? [{ contactId: extra.contactId, backgroundGalleryId: extra.visionCandidates[0].id }]
+          : [],
+      };
+    }
+
+    const replies = (extra.batch || [])
+      .filter((item) => item.type === 'message')
+      .map((item, index) => ({
+        contactId: item.contactId,
+        text: index % 2 === 0 ? '看到了，我晚一点再和你说。' : '好，我记住了。',
+      }));
+    const groupMessages = (extra.batch || [])
+      .filter((item) => item.type === 'group-message')
+      .map((item) => ({
+        groupId: item.groupId,
+        authorId: groupById(item.groupId)?.memberIds?.[0],
+        text: '我看到了，晚一点在群里继续说。',
+      }));
+    return { ...emptyResult, messages: replies, groupMessages };
+  }
+
+  function addPendingEvent(event) {
+    getChatState().pendingEvents.push({
+      id: makeId('event'),
+      createdAt: new Date().toISOString(),
+      ...event,
+    });
+  }
+
+  async function applyCoordinatorResult(result, options = {}) {
+    const state = getChatState();
+    for (const message of result.messages) {
+      const contact = contactById(message.contactId);
+      const stickerCandidate = stickerById(message.stickerId);
+      const sticker =
+        stickerCandidate && (!stickerCandidate.ownerId || stickerCandidate.ownerId === contact?.id)
+          ? stickerCandidate
+          : null;
+      if (!contact || (!String(message.text || '').trim() && !sticker)) continue;
+      state.threads[contact.id] ||= { messages: [] };
+      const text = applyRegexRules(message.text);
+      state.threads[contact.id].messages.push({
+        id: makeId('message'),
+        author: 'contact',
+        text,
+        stickerId: sticker ? message.stickerId : '',
+        time: nowTime(),
+        status: 'sent',
+      });
+      addPendingEvent({
+        type: 'message',
+        actorId: contact.id,
+        actorName: contact.name,
+        text: text || `[表情包：${sticker.note}]`,
+      });
+    }
+
+    for (const message of result.groupMessages || []) {
+      const group = groupById(message.groupId);
+      const contact = contactById(message.authorId);
+      const stickerCandidate = stickerById(message.stickerId);
+      const sticker =
+        stickerCandidate && (!stickerCandidate.ownerId || stickerCandidate.ownerId === contact?.id)
+          ? stickerCandidate
+          : null;
+      if (!group || !contact || (!String(message.text || '').trim() && !sticker)) continue;
+      const text = applyRegexRules(message.text);
+      state.threads[group.id] ||= { messages: [] };
+      state.threads[group.id].messages.push({
+        id: makeId('message'),
+        author: 'contact',
+        authorId: contact.id,
+        text,
+        stickerId: sticker ? message.stickerId : '',
+        time: nowTime(),
+        status: 'sent',
+      });
+      addPendingEvent({
+        type: 'group-message',
+        actorId: contact.id,
+        actorName: contact.name,
+        target: group.name,
+        text: text || `[表情包：${sticker.note}]`,
+      });
+    }
+
+    for (const recall of result.recalls || []) {
+      const threadId = recall.groupId || recall.contactId;
+      const message = state.threads[threadId]?.messages?.find((item) => item.id === recall.messageId);
+      if (!message || message.author !== 'contact') continue;
+      message.status = 'recalled';
+      addPendingEvent({
+        type: 'recall',
+        actorId: message.authorId || recall.contactId,
+        actorName: contactName(message.authorId || recall.contactId),
+        target: groupById(threadId)?.name || contactName(threadId),
+        text: '撤回了一条消息',
+      });
+    }
+
+    for (const post of result.posts) {
+      const contact = contactById(post.authorId);
+      if (!contact || !String(post.text || '').trim()) continue;
+      const item = {
+        id: makeId('feed'),
+        authorId: contact.id,
+        text: applyRegexRules(post.text),
+        time: nowLabel(),
+        images: [],
+        likes: [],
+        comments: [],
+        status: 'sent',
+      };
+      state.feed.unshift(item);
+      addPendingEvent({ type: 'post', actorId: contact.id, actorName: contact.name, text: item.text });
+    }
+
+    for (const comment of result.comments) {
+      const contact = contactById(comment.authorId);
+      const feed = state.feed.find((item) => item.id === comment.feedId);
+      if (!contact || !feed || !String(comment.text || '').trim()) continue;
+      feed.comments ||= [];
+      const text = applyRegexRules(comment.text);
+      feed.comments.push({ id: makeId('comment'), authorId: contact.id, text, status: 'sent' });
+      addPendingEvent({
+        type: 'comment',
+        actorId: contact.id,
+        actorName: contact.name,
+        text,
+        target: feed.text.slice(0, 60),
+      });
+    }
+
+    for (const groupData of result.groups || []) {
+      const memberIds = (groupData.memberIds || []).filter((id) => contactById(id));
+      if (!groupData.name || memberIds.length < 2) continue;
+      const id = makeId('group');
+      state.groups.push({
+        id,
+        name: String(groupData.name),
+        initial: String(groupData.name).slice(0, 1),
+        color: '#596e9a',
+        type: groupData.type === 'observer' ? 'observer' : 'system',
+        memberIds,
+        signature:
+          groupData.type === 'observer' ? '旁观模式 · 群成员不知道你能看见' : '系统创建的群聊',
+        avatar: '',
+      });
+      state.threads[id] = { messages: [] };
+      addPendingEvent({
+        type: 'group-created',
+        actorName: '系统',
+        target: groupData.name,
+        text: groupData.type === 'observer' ? '发现了一个旁观群聊' : '将 user 拉入了群聊',
+      });
+    }
+
+    for (const update of result.profileUpdates || []) {
+      const contact = contactById(update.contactId);
+      if (!contact) continue;
+      const avatar = state.gallery.find((item) => item.id === update.avatarGalleryId && item.url);
+      const background = state.gallery.find((item) => item.id === update.backgroundGalleryId && item.url);
+      if (avatar) contact.avatar = avatar.url;
+      if (background) contact.background = background.url;
+      if (String(update.publicId || '').trim() && update.publicId !== contact.publicId) {
+        contact.publicId = String(update.publicId).trim().slice(0, 60);
+        addPendingEvent({
+          type: 'profile-update',
+          actorId: contact.id,
+          actorName: contact.name,
+          text: `将公开 ID 修改为 ${contact.publicId}`,
+        });
+      }
+      if (String(update.signature || '').trim()) {
+        contact.signature = String(update.signature).trim().slice(0, 160);
+      }
+    }
+
+    if (result.summary && options.summaryTargetId) {
+      const target = state.summaries.find((item) => item.id === options.summaryTargetId);
+      if (target) {
+        target.text = result.summary.trim();
+        target.updatedAt = new Date().toISOString();
+        target.source = 'ai';
+      }
+    }
+
+    for (const job of result.imageJobs) {
+      await processImageJob(job);
+    }
+
+    state.runtime.lastRunAt = new Date().toISOString();
+    state.runtime.lastError = '';
+    if (options.purpose === 'story') state.deferredForPhone = [];
+    saveChatState();
+  }
+
+  async function processImageJob(job) {
+    const state = getChatState();
+    const settings = getGlobalSettings();
+    const imageSettings = settings.imageApi;
+    const prompt = String(job.prompt || '').trim();
+    if (!prompt) return;
+    const destination = ['dynamic', 'avatar', 'background'].includes(job.destination)
+      ? job.destination
+      : 'gallery';
+
+    const galleryItem = {
+      id: makeId('image'),
+      authorId: job.authorId || '',
+      prompt,
+      destination,
+      url: '',
+      time: nowLabel(),
+      status: settings.imageGeneration.enabled ? 'generating' : 'waiting',
+      source: 'ai',
+    };
+    state.gallery.unshift(galleryItem);
+    let dynamicMedia = null;
+    if (destination === 'dynamic') {
+      dynamicMedia = { url: '', prompt, status: galleryItem.status };
+      state.feed.unshift({
+        id: makeId('feed'),
+        authorId: contactById(galleryItem.authorId)?.id || 'user',
+        text: '分享了一张照片',
+        time: nowLabel(),
+        images: [dynamicMedia],
+        likes: [],
+        comments: [],
+        status: 'sent',
+      });
+    }
+    saveChatState();
+
+    if (!settings.imageGeneration.enabled) return;
+
+    try {
+      const url = await generateImageWithProvider(imageSettings, prompt);
+
+      if (!url) throw new Error('生图接口没有返回图片地址或图片数据。');
+      galleryItem.url = url;
+      galleryItem.status = 'ready';
+      if (dynamicMedia) Object.assign(dynamicMedia, { url, status: 'ready' });
+      const contact = contactById(galleryItem.authorId);
+      if (contact && destination === 'avatar') contact.avatar = url;
+      if (contact && destination === 'background') contact.background = url;
+      if (contact && ['avatar', 'background'].includes(destination)) contact.needsIdentityArt = false;
+      addPendingEvent({
+        type: 'image',
+        actorId: galleryItem.authorId,
+        actorName: contactById(galleryItem.authorId)?.name || getGlobalSettings().profile.name,
+        text: '相册新增了一张照片',
+      });
+    } catch (error) {
+      galleryItem.status = 'waiting';
+      if (dynamicMedia) dynamicMedia.status = 'waiting';
+      state.runtime.lastError = error.message;
+      console.error(`[${MODULE_ID}] 生图失败。`, error);
+    }
+    saveChatState();
+  }
+
+  function parseImageSize(value, fallback = [1024, 1024]) {
+    const match = String(value || '').match(/^(\d{2,5})x(\d{2,5})$/i);
+    return match ? [Number(match[1]), Number(match[2])] : fallback;
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(reader.error || new Error('图片读取失败'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  async function extractFirstImageFromZip(arrayBuffer) {
+    const view = new DataView(arrayBuffer);
+    let eocd = -1;
+    for (let offset = view.byteLength - 22; offset >= Math.max(0, view.byteLength - 65557); offset -= 1) {
+      if (view.getUint32(offset, true) === 0x06054b50) {
+        eocd = offset;
+        break;
+      }
+    }
+    if (eocd < 0) throw new Error('NAI 返回的压缩包无法识别。');
+    const centralOffset = view.getUint32(eocd + 16, true);
+    if (view.getUint32(centralOffset, true) !== 0x02014b50) throw new Error('NAI 压缩包目录无效。');
+    const method = view.getUint16(centralOffset + 10, true);
+    const compressedSize = view.getUint32(centralOffset + 20, true);
+    const fileNameLength = view.getUint16(centralOffset + 28, true);
+    const extraLength = view.getUint16(centralOffset + 30, true);
+    const localOffset = view.getUint32(centralOffset + 42, true);
+    const localNameLength = view.getUint16(localOffset + 26, true);
+    const localExtraLength = view.getUint16(localOffset + 28, true);
+    const nameBytes = new Uint8Array(arrayBuffer, centralOffset + 46, fileNameLength);
+    const fileName = new TextDecoder().decode(nameBytes);
+    const dataOffset = localOffset + 30 + localNameLength + localExtraLength;
+    const compressed = new Uint8Array(arrayBuffer, dataOffset, compressedSize);
+    let bytes = compressed;
+    if (method === 8) {
+      const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+    } else if (method !== 0) {
+      throw new Error(`暂不支持 NAI 压缩方式 ${method}`);
+    }
+    const mime = fileName.toLowerCase().endsWith('.webp') ? 'image/webp' : 'image/png';
+    return blobToDataUrl(new Blob([bytes], { type: mime }));
+  }
+
+  async function generateImageWithProvider(imageSettings, prompt) {
+    const transport = imageSettings.transport === 'custom' ? 'openai' : imageSettings.transport;
+    if (transport === 'builtin') {
+      const execute = getContext()?.executeSlashCommandsWithOptions;
+      if (!execute) throw new Error('没有检测到酒馆内置生图命令。');
+      const safePrompt = prompt.replaceAll('|', ' ').replaceAll('\n', ' ');
+      const result = await execute(`/sd quiet=true ${safePrompt}`);
+      return String(result?.pipe ?? result?.output ?? result ?? '').trim();
+    }
+
+    if (transport === 'comfyui') {
+      if (!imageSettings.url || !imageSettings.comfyWorkflow) {
+        throw new Error('请填写 ComfyUI 地址并粘贴 API 工作流 JSON。');
+      }
+      const escapedPrompt = prompt
+        .replaceAll('\\', '\\\\')
+        .replaceAll('"', '\\"')
+        .replaceAll('\r', '')
+        .replaceAll('\n', '\\n');
+      const workflow = JSON.parse(imageSettings.comfyWorkflow.replaceAll('{{prompt}}', escapedPrompt));
+      const base = String(imageSettings.url).replace(/\/+$/, '');
+      const queued = await fetch(`${base}/prompt`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt: workflow, client_id: makeId('tp') }),
+      });
+      if (!queued.ok) throw new Error(`ComfyUI 提交失败：${queued.status}`);
+      const promptId = (await queued.json()).prompt_id;
+      if (!promptId) throw new Error('ComfyUI 没有返回 prompt_id。');
+      for (let attempt = 0; attempt < 80; attempt += 1) {
+        await new Promise((resolve) => window.setTimeout(resolve, 750));
+        const historyResponse = await fetch(`${base}/history/${encodeURIComponent(promptId)}`);
+        if (!historyResponse.ok) continue;
+        const history = await historyResponse.json();
+        const outputs = history?.[promptId]?.outputs || {};
+        const image = Object.values(outputs).flatMap((output) => output.images || [])[0];
+        if (!image) continue;
+        const params = new URLSearchParams({
+          filename: image.filename,
+          subfolder: image.subfolder || '',
+          type: image.type || 'output',
+        });
+        const blob = await fetch(`${base}/view?${params}`).then((response) => response.blob());
+        return blobToDataUrl(blob);
+      }
+      throw new Error('ComfyUI 在 60 秒内没有完成图片。');
+    }
+
+    const key = getSessionSecret('image');
+    if (!imageSettings.url || !imageSettings.model || !key) {
+      throw new Error('当前生图接口的地址、模型和本次会话密钥都必须填写。');
+    }
+
+    if (transport === 'banana') {
+      const base = String(imageSettings.url).replace(/\/+$/, '');
+      const response = await fetch(
+        `${base}/models/${encodeURIComponent(imageSettings.model)}:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: prompt }] }],
+            generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
+          }),
+        },
+      );
+      if (!response.ok) throw new Error(`Gemini Image 返回 ${response.status}`);
+      const data = await response.json();
+      const inline = data?.candidates?.[0]?.content?.parts?.find((part) => part.inlineData)?.inlineData;
+      return inline?.data ? `data:${inline.mimeType || 'image/png'};base64,${inline.data}` : '';
+    }
+
+    if (transport === 'nai') {
+      const [width, height] = parseImageSize(imageSettings.size, [832, 1216]);
+      const response = await fetch(apiEndpoint(imageSettings.url, '/ai/generate-image'), {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          input: prompt,
+          model: imageSettings.model,
+          action: 'generate',
+          parameters: {
+            width,
+            height,
+            steps: Number(imageSettings.naiSteps) || 28,
+            scale: 5,
+            sampler: imageSettings.naiSampler || 'k_euler',
+            n_samples: 1,
+            negative_prompt: imageSettings.negativePrompt || '',
+            qualityToggle: true,
+          },
+        }),
+      });
+      if (!response.ok) throw new Error(`NovelAI 返回 ${response.status}`);
+      const contentType = response.headers.get('content-type') || '';
+      if (contentType.startsWith('image/')) return blobToDataUrl(await response.blob());
+      return extractFirstImageFromZip(await response.arrayBuffer());
+    }
+
+    const response = await fetch(apiEndpoint(imageSettings.url, '/images/generations'), {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${key}`,
+      },
+      body: JSON.stringify({
+        model: imageSettings.model,
+        prompt,
+        size: imageSettings.size || '1024x1024',
+        n: 1,
+        response_format: 'b64_json',
+      }),
+    });
+    if (!response.ok) throw new Error(`GPT Image 返回 ${response.status}`);
+    const data = await response.json();
+    return (
+      data?.data?.[0]?.url ||
+      (data?.data?.[0]?.b64_json ? `data:image/png;base64,${data.data[0].b64_json}` : '')
+    );
+  }
+
+  async function runCoordinator(root, purpose, extra = {}) {
+    if (coordinatorBusy) {
+      if (purpose === 'story') queuedStoryPayload = extra;
+      showToast(root, '手机主 AI 正在处理上一项任务', 'info');
+      return null;
+    }
+
+    coordinatorBusy = true;
+    render(root);
+    try {
+      let result;
+      if (!getContext() && !getGlobalSettings().phoneApi.enabled) {
+        result = simulateCoordinator(purpose, extra);
+      } else {
+        result = parseCoordinatorResponse(await requestPhoneAi(purpose, extra));
+      }
+      await applyCoordinatorResult(result, { ...extra, purpose });
+      return result;
+    } catch (error) {
+      getChatState().runtime.lastError = error.message;
+      saveChatState();
+      showToast(root, error.message, 'error');
+      console.error(`[${MODULE_ID}] 手机主 AI 处理失败。`, error);
+      return null;
+    } finally {
+      coordinatorBusy = false;
+      render(root);
+      if (queuedStoryPayload) {
+        const next = queuedStoryPayload;
+        queuedStoryPayload = null;
+        window.setTimeout(() => runCoordinator(root, 'story', next), 50);
+      }
+    }
+  }
+
+  function batchToUserEvents(batch) {
+    const state = getChatState();
+    const profile = getGlobalSettings().profile;
+    return batch.map((item) => {
+      if (item.type === 'message') {
+        const contact = contactById(item.contactId);
+        return {
+          id: makeId('event'),
+          createdAt: new Date().toISOString(),
+          type: 'message',
+          direction: 'outgoing',
+          actorId: 'user',
+          actorName: profile.name,
+          target: contact?.name || '联系人',
+          text: item.text,
+        };
+      }
+      if (item.type === 'group-message') {
+        return {
+          id: makeId('event'),
+          createdAt: new Date().toISOString(),
+          type: 'group-message',
+          direction: 'outgoing',
+          actorId: 'user',
+          actorName: profile.name,
+          target: groupById(item.groupId)?.name || '群聊',
+          text: item.text,
+        };
+      }
+      if (item.type === 'recall') {
+        return {
+          id: makeId('event'),
+          createdAt: new Date().toISOString(),
+          type: 'recall',
+          direction: 'outgoing',
+          actorId: 'user',
+          actorName: profile.name,
+          target: groupById(item.groupId)?.name || contactById(item.contactId)?.name || '会话',
+          text: '撤回了一条消息',
+        };
+      }
+      if (item.type === 'like') {
+        const feed = state.feed.find((entry) => entry.id === item.feedId);
+        return {
+          id: makeId('event'),
+          createdAt: new Date().toISOString(),
+          type: 'like',
+          direction: 'outgoing',
+          actorId: 'user',
+          actorName: profile.name,
+          target: feed?.text?.slice(0, 60) || '一条动态',
+          text: item.liked ? '点赞' : '取消点赞',
+        };
+      }
+      if (item.type === 'comment') {
+        const feed = state.feed.find((entry) => entry.id === item.feedId);
+        return {
+          id: makeId('event'),
+          createdAt: new Date().toISOString(),
+          type: 'comment',
+          direction: 'outgoing',
+          actorId: 'user',
+          actorName: profile.name,
+          target: feed?.text?.slice(0, 60) || '一条动态',
+          text: item.text,
+        };
+      }
+      return {
+        id: makeId('event'),
+        createdAt: new Date().toISOString(),
+        type: 'post',
+        direction: 'outgoing',
+        actorId: 'user',
+        actorName: profile.name,
+        text: item.text,
+      };
+    });
+  }
+
+  async function sendBatch(root) {
+    const batch = collectDraftBatch();
+    if (!batch.length) {
+      showToast(root, '还没有等待处理的消息、动态、评论或点赞', 'error');
+      return;
+    }
+    const state = getChatState();
+    const pendingStart = state.pendingEvents.length;
+    const result = await runCoordinator(root, 'batch', { batch });
+    if (!result) return;
+    const generatedEvents = state.pendingEvents.splice(pendingStart);
+    const userEvents = batchToUserEvents(batch);
+    state.pendingEvents.push(...userEvents, ...generatedEvents);
+    markBatchSent(batch);
+    saveChatState();
+    render(root);
+    showToast(root, '已发送给手机 AI，并完成本轮角色选择');
+  }
+
+  function deferBatchToStory(root) {
+    const batch = collectDraftBatch();
+    if (!batch.length) {
+      showToast(root, '还没有等待处理的内容', 'error');
+      return;
+    }
+    const state = getChatState();
+    const userEvents = batchToUserEvents(batch);
+    state.pendingEvents.push(...userEvents);
+    state.deferredForPhone.push(...clone(userEvents));
+    markBatchSent(batch);
+    for (const thread of Object.values(state.threads)) {
+      for (const message of thread.messages) {
+        if (batch.some((item) => item.id === message.id) && message.author === 'user') {
+          message.status = message.status === 'recalled' ? 'recalled' : 'deferred';
+        }
+      }
+    }
+    saveChatState();
+    render(root);
+    showToast(root, '已只保存到记录；下一轮正文会先读到这些内容');
+  }
+
+  function addSummary(root) {
+    const state = getChatState();
+    state.summaries.push({
+      id: makeId('summary'),
+      title: ordinalSummaryName(state.summaries.length),
+      text: '',
+      updatedAt: '',
+      source: 'manual',
+    });
+    saveChatState();
+    render(root);
+  }
+
+  function saveSummaries(root) {
+    const state = getChatState();
+    for (const summary of state.summaries) {
+      summary.updatedAt = new Date().toISOString();
+      summary.source = 'manual';
+    }
+    saveChatState();
+    render(root);
+    showToast(root, '所有小总结修改都已保存');
+  }
+
+  async function generateSummaryRange(root) {
+    const startFloor = Math.max(
+      0,
+      Number(root.querySelector('[data-tp-summary-range="start"]')?.value) || 0,
+    );
+    const endFloor = Math.max(
+      startFloor,
+      Number(root.querySelector('[data-tp-summary-range="end"]')?.value) || startFloor,
+    );
+    const summaryTargetId = root.querySelector('[data-tp-summary-target]')?.value;
+    const context = getContext();
+    const storyRange = Array.isArray(context?.chat)
+      ? context.chat.slice(startFloor, endFloor + 1).map((message, index) => ({
+          floor: startFloor + index,
+          role: message.is_user ? 'user' : 'assistant',
+          name: message.name || (message.is_user ? context.name1 : context.name2),
+          content: String(message.mes || '').slice(0, 16000),
+        }))
+      : [];
+    const result = await runCoordinator(root, 'summary-range', {
+      startFloor,
+      endFloor,
+      storyRange,
+      summaryTargetId,
+    });
+    if (result?.summary) showToast(root, '指定楼层的小总结已经回填');
+  }
+
+  function pendingEventsText(events) {
+    return events
+      .map((event) => {
+        if (event.direction === 'outgoing' && event.type === 'message') {
+          return `${event.actorName} 给 ${event.target} 回复：${event.text}`;
+        }
+        if (event.direction === 'outgoing' && event.type === 'post') {
+          return `${event.actorName} 发布动态：${event.text}`;
+        }
+        if (event.direction === 'outgoing' && event.type === 'comment') {
+          return `${event.actorName} 评论动态“${event.target}”：${event.text}`;
+        }
+        if (event.direction === 'outgoing' && event.type === 'group-message') {
+          return `${event.actorName} 在群聊“${event.target}”中发送：${event.text}`;
+        }
+        if (event.direction === 'outgoing' && event.type === 'recall') {
+          return `${event.actorName} 在“${event.target}”中撤回了一条消息`;
+        }
+        if (event.direction === 'outgoing' && event.type === 'like') {
+          return `${event.actorName}${event.text}了动态“${event.target}”`;
+        }
+        if (event.type === 'message') return `${event.actorName} 发来消息：${event.text}`;
+        if (event.type === 'group-message') return `${event.actorName} 在群聊“${event.target}”中说：${event.text}`;
+        if (event.type === 'recall') return `${event.actorName} 在“${event.target}”中撤回了一条消息`;
+        if (event.type === 'group-created') return `${event.actorName}${event.text}“${event.target}”`;
+        if (event.type === 'post') return `${event.actorName} 发布动态：${event.text}`;
+        if (event.type === 'comment') return `${event.actorName} 评论动态：${event.text}`;
+        if (event.type === 'image') return `${event.actorName}：${event.text}`;
+        if (event.type === 'profile-update') return `${event.actorName}${event.text}`;
+        return `${event.actorName || '手机'}：${event.text || ''}`;
+      })
+      .join('\n');
+  }
+
+  async function attachPendingEventsToUserMessage(messageId) {
+    const context = getContext();
+    const state = getChatState();
+    if (!context || !context.chat?.[messageId]) return;
+
+    const events = clone(state.pendingEvents);
+    const packetText = pendingEventsText(events);
+    const profile = clone(getGlobalSettings().profile);
+    const message = context.chat[messageId];
+    message.extra ||= {};
+    message.extra.tavern_pocket = {
+      version: 4,
+      attachedAt: new Date().toISOString(),
+      profile,
+      events,
+    };
+
+    context.setExtensionPrompt?.(
+      PROMPT_KEY,
+      `<phone_profile>\n这是 user 在小手机通讯中公开设置的个人资料，角色可以正常读取：\n名字：${
+        profile.name
+      }\nID：${profile.id}\n个性签名：${profile.signature || '未填写'}\n</phone_profile>${
+        events.length
+          ? `\n<phone_context>\n以下是 user 本轮发送正文前发生的小手机内容。请将其视为已经发生的线上事件，并保持角色认知边界：\n${packetText}\n</phone_context>`
+          : ''
+      }`,
+      1,
+      0,
+      false,
+      0,
+    );
+
+    if (events.length) {
+      state.pendingEvents = [];
+      saveChatState();
+    }
+    await context.saveChat?.();
+  }
+
+  async function testPhoneApi(root) {
+    if (!getContext() && !getGlobalSettings().phoneApi.enabled) {
+      showToast(root, '本地预览未连接真实接口；标签和批量流程可以继续体验', 'info');
+      return;
+    }
+    if (coordinatorBusy) {
+      showToast(root, '手机主 AI 正在处理上一项任务', 'info');
+      return;
+    }
+
+    coordinatorBusy = true;
+    render(root);
+    try {
+      const rawText = await requestPhoneAi('test', { connectionTest: true });
+      parseCoordinatorResponse(rawText);
+      getGlobalSettings().phoneApi.connected = true;
+      saveGlobalSettings();
+      showToast(root, '手机 API 连接和返回格式都正常');
+    } catch (error) {
+      getGlobalSettings().phoneApi.connected = false;
+      saveGlobalSettings();
+      getChatState().runtime.lastError = error.message;
+      saveChatState();
+      showToast(root, `手机 API 测试失败：${error.message}`, 'error');
+    } finally {
+      coordinatorBusy = false;
+      render(root);
+    }
+  }
+
+  async function fetchPhoneModels(root) {
+    const settings = getGlobalSettings().phoneApi;
+    const key = getSessionSecret('phone');
+    if (settings.transport !== 'custom' || !settings.url || !key) {
+      showToast(root, '请先填写自定义 API 地址和本次会话密钥', 'error');
+      return;
+    }
+    try {
+      const response = await fetch(apiEndpoint(settings.url, '/models'), {
+        headers: { Authorization: `Bearer ${key}` },
+      });
+      if (!response.ok) throw new Error(`获取模型失败：${response.status}`);
+      const data = await response.json();
+      settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
+        .map((item) => (typeof item === 'string' ? item : item?.id))
+        .filter(Boolean)
+        .sort();
+      if (!settings.model && settings.models.length) settings.model = settings.models[0];
+      saveGlobalSettings();
+      render(root);
+      showToast(root, settings.models.length ? `已获取 ${settings.models.length} 个模型` : '接口没有返回模型列表');
+    } catch (error) {
+      showToast(root, error.message, 'error');
+    }
+  }
+
+  async function connectPhoneApi(root) {
+    const phone = getGlobalSettings().phoneApi;
+    phone.enabled = true;
+    saveGlobalSettings();
+    await testPhoneApi(root);
+  }
+
+  function readImageFile(file, maxEdge = 1280) {
+    return new Promise((resolve, reject) => {
+      if (!file?.type?.startsWith('image/')) {
+        reject(new Error('请选择图片文件'));
+        return;
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(reader.error || new Error('图片读取失败'));
+      reader.onload = () => {
+        const image = new Image();
+        image.onerror = () => reject(new Error('图片格式无法识别'));
+        image.onload = () => {
+          const scale = Math.min(1, maxEdge / Math.max(image.naturalWidth, image.naturalHeight));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+          resolve(canvas.toDataURL('image/jpeg', 0.86));
+        };
+        image.src = String(reader.result || '');
+      };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function validateImageWorldBook(value) {
+    if (!value || value.format !== 'tavern-pocket-image-worldbook' || !Array.isArray(value.entries)) {
+      throw new Error('这不是酒馆小手机支持的生图世界书 JSON');
+    }
+    return {
+      format: 'tavern-pocket-image-worldbook',
+      version: Number(value.version) || 1,
+      name: String(value.name || '导入的生图世界书'),
+      entries: value.entries
+        .filter((entry) => entry && entry.content)
+        .map((entry, index) => ({
+          id: String(entry.id || makeId(`image-rule-${index}`)),
+          name: String(entry.name || `规则 ${index + 1}`),
+          enabled: entry.enabled !== false,
+          content: String(entry.content),
+        })),
+    };
+  }
+
+  function saveImageWorldBook(root) {
+    try {
+      const raw = root.querySelector('[data-tp-image-worldbook-text]')?.value || '';
+      getGlobalSettings().imageWorldBook = imageWorldBookFromText(raw);
+      saveGlobalSettings();
+      showToast(root, '生图世界书已保存');
+    } catch (error) {
+      showToast(root, `保存失败：${error.message}`, 'error');
+    }
+  }
+
+  function downloadJson(data, fileName) {
+    const text = JSON.stringify(data, null, 2);
+    const url = URL.createObjectURL(new Blob([text], { type: 'application/json;charset=utf-8' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportImageWorldBook(root) {
+    downloadJson(getGlobalSettings().imageWorldBook, '酒馆小手机-生图世界书.json');
+    showToast(root, '生图世界书已导出');
+  }
+
+  function validatePresetFile(value) {
+    const list = Array.isArray(value) ? value : value?.presets;
+    if (!Array.isArray(list)) throw new Error('这不是可识别的酒馆小手机预设文件');
+    return list
+      .filter((item) => item && item.content)
+      .map((item, index) => ({
+        id: String(item.id || makeId(`preset-${index}`)),
+        name: String(item.name || `规则 ${index + 1}`),
+        enabled: item.enabled !== false,
+        content: String(item.content),
+      }));
+  }
+
+  function exportPresets(root) {
+    downloadJson(
+      {
+        format: 'tavern-pocket-presets',
+        version: 1,
+        presets: getGlobalSettings().presets,
+      },
+      '酒馆小手机-角色行动预设.json',
+    );
+    showToast(root, '预设已导出');
+  }
+
+  async function handleFileInput(target, root) {
+    const files = [...(target.files || [])];
+    if (!files.length) return;
+    try {
+      if (target.dataset.tpModalUpload) {
+        const dataUrl = await readImageFile(
+          files[0],
+          ['avatar', 'sticker'].includes(target.dataset.tpModalUpload) ? 640 : 1600,
+        );
+        ui.modal.uploads[target.dataset.tpModalUpload] = dataUrl;
+        const preview = root.querySelector(
+          `[data-tp-upload-preview="${target.dataset.tpModalUpload}"]`,
+        );
+        if (preview) preview.innerHTML = `<img src="${escapeAttribute(dataUrl)}" alt="上传预览" />`;
+        showToast(root, '图片已读取，点击保存后生效');
+        return;
+      }
+      if (target.hasAttribute('data-tp-wallpaper-upload')) {
+        getGlobalSettings().wallpaper = await readImageFile(files[0], 1800);
+        saveGlobalSettings();
+        render(root);
+        showToast(root, '自定义壁纸已应用');
+        return;
+      }
+      if (target.dataset.tpContactUpload) {
+        const contact = contactById(target.dataset.tpContactId);
+        if (!contact) return;
+        const dataUrl = await readImageFile(
+          files[0],
+          target.dataset.tpContactUpload === 'avatar' ? 640 : 1600,
+        );
+        contact[target.dataset.tpContactUpload] = dataUrl;
+        contact.needsIdentityArt = false;
+        saveChatState();
+        render(root);
+        showToast(root, target.dataset.tpContactUpload === 'avatar' ? '角色头像已更新' : '角色背景墙已更新');
+        return;
+      }
+      if (target.hasAttribute('data-tp-gallery-upload')) {
+        const authorId = target.dataset.tpContactId || 'user';
+        for (const file of files.slice(0, 8)) {
+          const dataUrl = await readImageFile(file, 1600);
+          getChatState().gallery.unshift({
+            id: makeId('image'),
+            authorId,
+            prompt: file.name,
+            destination: 'gallery',
+            url: dataUrl,
+            time: nowLabel(),
+            status: 'ready',
+            source: 'upload',
+          });
+        }
+        saveChatState();
+        render(root);
+        showToast(root, `已上传 ${Math.min(files.length, 8)} 张图片`);
+        return;
+      }
+      if (target.hasAttribute('data-tp-import-image-book')) {
+        const text = await files[0].text();
+        getGlobalSettings().imageWorldBook = validateImageWorldBook(JSON.parse(text));
+        saveGlobalSettings();
+        render(root);
+        showToast(root, '生图世界书导入成功');
+        return;
+      }
+      if (target.hasAttribute('data-tp-import-presets')) {
+        const text = await files[0].text();
+        getGlobalSettings().presets = validatePresetFile(JSON.parse(text));
+        saveGlobalSettings();
+        render(root);
+        showToast(root, '角色行动预设载入成功');
+      }
+    } catch (error) {
+      showToast(root, error.message, 'error');
+    } finally {
+      target.value = '';
+    }
+  }
+
+  async function generateContactArt(root, contactId, artKind) {
+    const contact = contactById(contactId);
+    if (!contact) return;
+    const settings = getGlobalSettings();
+    if (!settings.imageGeneration.enabled || (!settings.phoneApi.enabled && getContext())) {
+      await processImageJob({
+        authorId: contact.id,
+        destination: artKind === 'background' ? 'background' : 'avatar',
+        prompt:
+          artKind === 'background'
+            ? `${contact.name}会选择的个人主页背景墙；个性签名：${contact.signature || '未填写'}`
+            : `${contact.name}会选择的社交头像；个性签名：${contact.signature || '未填写'}`,
+      });
+      render(root);
+      showToast(root, '已保存图片描述占位；启用手机主 AI 和 AI 生图后可生成真实图片');
+      return;
+    }
+    const result = await runCoordinator(root, 'contact-art', { contactId, artKind });
+    if (result) showToast(root, artKind === 'background' ? '背景墙任务已创建' : '头像任务已创建');
+  }
+
+  async function chooseContactBackground(root, contactId) {
+    const candidates = getChatState().gallery
+      .filter((item) => item.url)
+      .slice(0, 6)
+      .map((item) => ({ id: item.id, url: item.url, prompt: item.prompt }));
+    if (!candidates.length) {
+      showToast(root, '请先向相册上传至少一张图片', 'error');
+      return;
+    }
+    const result = await runCoordinator(root, 'choose-background', {
+      contactId,
+      visionCandidates: candidates,
+    });
+    if (result) showToast(root, '识图 AI 已完成背景墙选择');
+  }
+
+  function clearPendingPrompt() {
+    getContext()?.setExtensionPrompt?.(PROMPT_KEY, '', 1, 0, false, 0);
+  }
+
+  function renderAttachedPhoneEvents(messageId) {
+    const context = getContext();
+    const attachment = context?.chat?.[messageId]?.extra?.tavern_pocket;
+    if (!attachment?.events?.length) return;
+    const messageElement = document.querySelector(`.mes[mesid="${messageId}"]`);
+    if (!messageElement || messageElement.querySelector('.tp-inline-phone-events')) return;
+    const target = messageElement.querySelector('.mes_text') || messageElement;
+    const wrapper = document.createElement(isPhoneFoldEnabled() ? 'details' : 'div');
+    wrapper.className = 'tp-inline-phone-events';
+    if (wrapper instanceof HTMLDetailsElement) {
+      const summary = document.createElement('summary');
+      summary.textContent = `📱 本轮手机内容（${attachment.events.length}）`;
+      wrapper.append(summary);
+    }
+    const list = document.createElement('div');
+    list.className = 'tp-inline-phone-events__list';
+    for (const event of attachment.events) {
+      const item = document.createElement('p');
+      item.textContent = pendingEventsText([event]);
+      list.append(item);
+    }
+    wrapper.append(list);
+    target.append(wrapper);
+  }
+
+  function storyEventKey(messageId) {
+    const context = getContext();
+    const message = context?.chat?.[messageId];
+    return `${context?.chatId || 'chat'}:${messageId}:${message?.swipe_id ?? 0}:${String(message?.mes || '').length}`;
+  }
+
+  function scheduleStoryObservation(root, messageId, type) {
+    if (type === 'quiet' || type === 'impersonate') return;
+    const settings = getGlobalSettings();
+    if (!settings.phoneApi.enabled || !settings.phoneApi.autoObserve) return;
+    const state = getChatState();
+    const key = storyEventKey(messageId);
+    if (state.processedStoryIds.includes(key)) return;
+    state.processedStoryIds.push(key);
+    state.processedStoryIds = state.processedStoryIds.slice(-100);
+    saveChatState();
+    window.setTimeout(() => runCoordinator(root, 'story', { triggerMessageId: messageId }), 120);
+  }
+
+  function bindRuntimeEvents(root) {
+    const context = getContext();
+    if (!context?.eventSource || !context?.eventTypes) return;
+
+    const bind = (event, handler) => {
+      if (!event) return;
+      context.eventSource.on(event, handler);
+      runtimeListeners.push({ event, handler });
+    };
+
+    bind(context.eventTypes.CHARACTER_MESSAGE_RENDERED, (messageId, type) =>
+      scheduleStoryObservation(root, messageId, type),
+    );
+    bind(context.eventTypes.MESSAGE_SENT, (messageId) => attachPendingEventsToUserMessage(messageId));
+    bind(context.eventTypes.USER_MESSAGE_RENDERED, (messageId) => renderAttachedPhoneEvents(messageId));
+    bind(context.eventTypes.GENERATION_ENDED, clearPendingPrompt);
+    bind(context.eventTypes.CHAT_CHANGED, () => {
+      ui.activeContactId = null;
+      ui.commTab = 'messages';
+      render(root);
+      window.setTimeout(() => {
+        for (let i = 0; i < (getContext()?.chat?.length || 0); i += 1) renderAttachedPhoneEvents(i);
+      }, 100);
+    });
+  }
+
+  function handleInput(event, root) {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) return;
+
+    if (target.matches('[data-tp-search]')) {
+      ui.search = target.value;
+      const active = document.activeElement === target;
+      render(root);
+      if (active) {
+        const next = root.querySelector('[data-tp-search]');
+        next?.focus();
+        next?.setSelectionRange(ui.search.length, ui.search.length);
+      }
+      return;
+    }
+
+    if (target.dataset.tpThreadDraft) {
+      getChatState().drafts[target.dataset.tpThreadDraft] = target.value;
+      saveChatState();
+      return;
+    }
+
+    if (target.hasAttribute('data-tp-feed-draft')) {
+      getChatState().feedDraft = target.value;
+      saveChatState();
+      return;
+    }
+
+    if (target.dataset.tpCommentDraft) {
+      getChatState().commentDrafts[target.dataset.tpCommentDraft] = target.value;
+      saveChatState();
+      return;
+    }
+
+    if (target.dataset.tpSummaryTitle) {
+      const summary = getChatState().summaries.find((item) => item.id === target.dataset.tpSummaryTitle);
+      if (summary) summary.title = target.value;
+      saveChatState();
+      return;
+    }
+
+    if (target.dataset.tpSummaryText) {
+      const summary = getChatState().summaries.find((item) => item.id === target.dataset.tpSummaryText);
+      if (summary) summary.text = target.value;
+      saveChatState();
+      return;
+    }
+
+    if (target.hasAttribute('data-tp-image-worldbook-text')) return;
+
+    if (target.dataset.tpApiSecret) {
+      if (target.value !== '••••••••••••') setSessionSecret(target.dataset.tpApiSecret, target.value);
+      return;
+    }
+
+    if (target.dataset.tpGlobalPath) {
+      const value = target.type === 'number' ? Number(target.value) : target.value;
+      setPath(getGlobalSettings(), target.dataset.tpGlobalPath, value);
+      saveGlobalSettings();
+      if (['imageApi.comfyWorkflow'].includes(target.dataset.tpGlobalPath)) return;
+    }
+
+    if (target.dataset.tpChatPath) {
+      setPath(getChatState(), target.dataset.tpChatPath, target.value);
+      saveChatState();
+    }
+  }
+
+  function handleChange(event, root) {
+    const target = event.target;
+    if (!(target instanceof HTMLInputElement || target instanceof HTMLSelectElement)) return;
+
+    if (target.type === 'file') {
+      handleFileInput(target, root);
+      return;
+    }
+
+    if (target.dataset.tpGlobalPath) {
+      let value =
+        target.type === 'checkbox' ? target.checked : target.type === 'number' ? Number(target.value) : target.value;
+      if (target.dataset.tpGlobalPath === 'contextTurns') value = Math.min(50, Math.max(1, value || 1));
+      if (target.dataset.tpGlobalPath === 'phoneApi.maxTokens') {
+        value = Math.min(30000, Math.max(256, value || 4096));
+      }
+      setPath(getGlobalSettings(), target.dataset.tpGlobalPath, value);
+      saveGlobalSettings();
+      if (target.dataset.tpGlobalPath === 'theme') {
+        root.dataset.tpTheme = value;
+        return;
+      }
+      if (target.dataset.tpGlobalPath === 'accent') {
+        root.dataset.tpAccent = value;
+        return;
+      }
+      if (target.dataset.tpGlobalPath === 'visualStyle') {
+        root.dataset.tpVisualStyle = value;
+        return;
+      }
+      render(root);
+      return;
+    }
+
+    if (target.dataset.tpAction === 'toggle-regex') {
+      const rule = getGlobalSettings().regexRules.find((item) => item.id === target.dataset.tpRegexId);
+      if (rule) rule.enabled = target.checked;
+      saveGlobalSettings();
+      return;
+    }
+
+    if (target.dataset.tpAction === 'toggle-preset') {
+      const preset = getGlobalSettings().presets.find((item) => item.id === target.dataset.tpPresetId);
+      if (preset) preset.enabled = target.checked;
+      saveGlobalSettings();
+    }
+  }
+
+  async function handleClick(event, root) {
+    const button = event.target.closest('[data-tp-action]');
+    if (!(button instanceof HTMLElement) || !root.contains(button)) return;
+    const action = button.dataset.tpAction;
+
+    if (action === 'open') return openPhone(root);
+    if (action === 'close') return closePhone(root);
+    if (action === 'home') {
+      ui.view = 'home';
+      ui.activeContactId = null;
+      ui.activeGroupId = null;
+      ui.contactProfileId = null;
+      ui.plusMenuOpen = false;
+      ui.settingsOpen = '';
+      ui.search = '';
+      return render(root);
+    }
+    if (action === 'open-app') {
+      ui.view = button.dataset.tpApp || 'home';
+      if (ui.view !== 'about') ui.settingsOpen = '';
+      return render(root);
+    }
+    if (action === 'toggle-settings-section') {
+      const currentSection = button.closest('details');
+      root.querySelectorAll('.tp-settings-section').forEach((section) => {
+        if (section !== currentSection) section.open = false;
+      });
+      ui.settingsOpen = currentSection?.open ? '' : button.dataset.tpSectionId || '';
+      return;
+    }
+    if (action === 'comm-tab') {
+      ui.commTab = button.dataset.tpTab || 'messages';
+      ui.feedAuthorFilter = '';
+      ui.search = '';
+      return render(root);
+    }
+    if (action === 'open-thread') {
+      ui.activeContactId = button.dataset.tpContactId;
+      ui.activeGroupId = null;
+      ui.contactProfileId = null;
+      return render(root);
+    }
+    if (action === 'open-contact-home') {
+      ui.contactProfileId = button.dataset.tpContactId;
+      ui.activeContactId = null;
+      ui.activeGroupId = null;
+      return render(root);
+    }
+    if (action === 'open-group-thread') {
+      ui.activeGroupId = button.dataset.tpGroupId;
+      ui.activeContactId = null;
+      ui.contactProfileId = null;
+      return render(root);
+    }
+    if (action === 'back-to-communication') {
+      ui.activeContactId = null;
+      ui.activeGroupId = null;
+      ui.contactProfileId = null;
+      return render(root);
+    }
+    if (action === 'edit-profile') return openModal(root, 'profile');
+    if (action === 'toggle-plus-menu') {
+      ui.plusMenuOpen = !ui.plusMenuOpen;
+      return render(root);
+    }
+    if (action === 'add-contact') {
+      ui.plusMenuOpen = false;
+      return openModal(root, 'contact');
+    }
+    if (action === 'edit-contact') return openModal(root, 'contact', button.dataset.tpContactId);
+    if (action === 'add-group') {
+      ui.plusMenuOpen = false;
+      return openModal(root, 'group');
+    }
+    if (action === 'close-modal') return closeModal(root);
+    if (action === 'save-profile') return saveProfileFromModal(root);
+    if (action === 'save-contact') return saveContactFromModal(root);
+    if (action === 'save-group') return saveGroupFromModal(root);
+    if (action === 'shuffle-contact-wall') {
+      const select = root.querySelector('#tp-modal-contact-wall');
+      if (!select) return;
+      const values = ['aurora', 'ocean', 'dusk', 'forest', 'mono'].filter(
+        (value) => value !== select.value,
+      );
+      select.value = values[Math.floor(Math.random() * values.length)] || 'aurora';
+      return showToast(root, '已随机选择一个默认背景，保存后生效');
+    }
+    if (action === 'queue-message') return queueMessage(root, button.dataset.tpContactId, 'contact');
+    if (action === 'queue-group-message') return queueMessage(root, button.dataset.tpGroupId, 'group');
+    if (action === 'toggle-message-menu') {
+      ui.messageMenuId = ui.messageMenuId === button.dataset.tpMessageId ? '' : button.dataset.tpMessageId;
+      return render(root);
+    }
+    if (action === 'recall-message') {
+      return recallMessage(root, button.dataset.tpThreadId, button.dataset.tpMessageId);
+    }
+    if (action === 'batch-send') return sendBatch(root);
+    if (action === 'defer-batch') return deferBatchToStory(root);
+    if (action === 'toggle-feed-composer') {
+      ui.feedComposerOpen = !ui.feedComposerOpen;
+      return render(root);
+    }
+    if (action === 'stage-post') return stagePost(root);
+    if (action === 'stage-comment') return stageComment(root, button.dataset.tpFeedId);
+    if (action === 'toggle-like') return toggleLike(root, button.dataset.tpFeedId);
+    if (action === 'open-contact-dynamic') {
+      ui.contactProfileId = null;
+      ui.activeContactId = null;
+      ui.commTab = 'dynamic';
+      ui.feedAuthorFilter = button.dataset.tpContactId;
+      return render(root);
+    }
+    if (action === 'clear-feed-filter') {
+      ui.feedAuthorFilter = '';
+      return render(root);
+    }
+    if (action === 'gallery-tab') {
+      ui.galleryTab = button.dataset.tpGalleryTab || 'ai';
+      return render(root);
+    }
+    if (action === 'add-sticker') return openModal(root, 'sticker');
+    if (action === 'save-sticker') return saveStickerFromModal(root);
+    if (action === 'delete-sticker') {
+      getChatState().stickers = getChatState().stickers.filter(
+        (sticker) => sticker.id !== button.dataset.tpStickerId,
+      );
+      saveChatState();
+      return render(root);
+    }
+    if (action === 'add-summary') return addSummary(root);
+    if (action === 'save-summaries') return saveSummaries(root);
+    if (action === 'generate-summary-range') return generateSummaryRange(root);
+    if (action === 'delete-summary') {
+      const state = getChatState();
+      state.summaries = state.summaries.filter((item) => item.id !== button.dataset.tpSummaryId);
+      if (!state.summaries.length) addSummary(root);
+      else {
+        saveChatState();
+        render(root);
+      }
+      return;
+    }
+    if (action === 'generate-contact-art') {
+      return generateContactArt(root, button.dataset.tpContactId, button.dataset.tpArtKind);
+    }
+    if (action === 'modal-generate-contact-art') {
+      const { tpContactId: contactId, tpArtKind: artKind } = button.dataset;
+      closeModal(root);
+      return generateContactArt(root, contactId, artKind);
+    }
+    if (action === 'choose-contact-background') {
+      return chooseContactBackground(root, button.dataset.tpContactId);
+    }
+    if (action === 'modal-choose-contact-background') {
+      const contactId = button.dataset.tpContactId;
+      closeModal(root);
+      return chooseContactBackground(root, contactId);
+    }
+    if (action === 'edit-preset') return openModal(root, 'preset', button.dataset.tpPresetId);
+    if (action === 'add-preset') return openModal(root, 'preset');
+    if (action === 'save-preset') return savePresetFromModal(root);
+    if (action === 'delete-preset') {
+      getGlobalSettings().presets = getGlobalSettings().presets.filter(
+        (preset) => preset.id !== button.dataset.tpPresetId,
+      );
+      saveGlobalSettings();
+      return render(root);
+    }
+    if (action === 'edit-regex') return openModal(root, 'regex', button.dataset.tpRegexId);
+    if (action === 'add-regex') return openModal(root, 'regex');
+    if (action === 'save-regex') return saveRegexFromModal(root);
+    if (action === 'delete-regex') {
+      getGlobalSettings().regexRules = getGlobalSettings().regexRules.filter(
+        (rule) => rule.id !== button.dataset.tpRegexId,
+      );
+      saveGlobalSettings();
+      return render(root);
+    }
+    if (action === 'save-image-book') return saveImageWorldBook(root);
+    if (action === 'export-image-book') return exportImageWorldBook(root);
+    if (action === 'export-presets') return exportPresets(root);
+    if (action === 'clear-wallpaper') {
+      getGlobalSettings().wallpaper = '';
+      saveGlobalSettings();
+      return render(root);
+    }
+    if (action === 'fetch-phone-models') return fetchPhoneModels(root);
+    if (action === 'connect-phone-api') return connectPhoneApi(root);
+    if (action === 'test-phone-api') {
+      return testPhoneApi(root);
+    }
+    if (action === 'test-image-tag') {
+      const parsed = extractImageJobs(
+        '普通文本 [IMAGE]{"authorId":"shen-yan","destination":"gallery","prompt":"night city portrait"}[/IMAGE]',
+      );
+      return showToast(
+        root,
+        parsed.jobs.length === 1 ? 'IMAGE 标签解析正常，不会在没有标签时触发生图' : 'IMAGE 标签解析失败',
+        parsed.jobs.length === 1 ? 'success' : 'error',
+      );
+    }
+  }
+
+  function initialize() {
+    if (document.getElementById(ROOT_ID)) return;
+    document.body.insertAdjacentHTML('beforeend', createRootMarkup());
+    const root = document.getElementById(ROOT_ID);
+    if (!root) return;
+
+    render(root);
+    updateClock(root);
+    bindRuntimeEvents(root);
+
+    root.addEventListener('click', (event) => handleClick(event, root));
+    root.addEventListener('input', (event) => handleInput(event, root));
+    root.addEventListener('change', (event) => handleChange(event, root));
+    root.querySelector('[data-tp-modal]')?.addEventListener('click', (event) => {
+      if (event.target === event.currentTarget) closeModal(root);
+    });
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape' && root.classList.contains('tp-root--open')) {
+        if (root.querySelector('[data-tp-modal]')?.open) closeModal(root);
+        else closePhone(root);
+      }
+    });
+
+    clockTimer = window.setInterval(() => updateClock(root), 30_000);
+    window.setTimeout(() => {
+      for (let i = 0; i < (getContext()?.chat?.length || 0); i += 1) renderAttachedPhoneEvents(i);
+    }, 200);
+    console.info(`[${MODULE_ID}] 酒馆小手机 ${VERSION} 已加载。`);
+  }
+
+  function cleanUp() {
+    window.clearInterval(clockTimer);
+    window.clearTimeout(toastTimer);
+    const context = getContext();
+    for (const { event, handler } of runtimeListeners) {
+      context?.eventSource?.removeListener?.(event, handler);
+    }
+    clearPendingPrompt();
+    document.getElementById(ROOT_ID)?.remove();
+  }
+
+  window.addEventListener('pagehide', cleanUp, { once: true });
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initialize, { once: true });
+  } else {
+    initialize();
+  }
+})();

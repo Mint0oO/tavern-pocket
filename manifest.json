@@ -1,0 +1,9 @@
+{
+  "display_name": "酒馆小手机",
+  "loading_order": 10,
+  "js": "index.js",
+  "css": "style.css",
+  "author": "项目作者（待填写）",
+  "version": "0.4.1",
+  "auto_update": false
+}
