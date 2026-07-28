@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>酒馆小手机 · 0.6.0 本地预览</title>
+    <title>酒馆小手机 · 0.6.1 本地预览</title>
     <link rel="stylesheet" href="style.css" />
     <style>
       body {
@@ -80,7 +80,7 @@
   </head>
   <body>
     <main class="preview-copy">
-      <span>LOCAL PREVIEW · 0.6.0</span>
+      <span>LOCAL PREVIEW · 0.6.1</span>
       <h1>酒馆小手机</h1>
       <p>
         这是不连接 SillyTavern 和真实 API 的交互预览。你可以安全体验新版通讯、小总结、相册、外观、预设和接口页面。
@@ -108,24 +108,25 @@
                 character_book: {
                   entries: [
                     {
-                      name: "莉亚",
-                      key: ["莉亚", "Leah"],
-                      content: "女性雕塑家，住在森林小屋。性格独立温和，喜欢自然与艺术。",
+                      name: "世界观设定",
+                      key: [],
+                      content: "星露谷与鹈鹕镇的地点、季节和生活规则。",
                     },
                     {
-                      name: "塞巴斯蒂安",
-                      key: ["塞巴斯蒂安", "Sebastian"],
-                      content: "男性程序员，住在山路木匠店的地下室。性格内向，喜欢摩托车和雨天。",
+                      name: "角色速览",
+                      key: [],
+                      content:
+                        "- 姓名：亚历克斯\n性别：男\n年龄：青年\n备注：热爱运动，梦想成为职业运动员。\n\n- 姓名：艾利欧特\n性别：男\n年龄：青年\n备注：住在海边小屋的作家。",
                     },
                     {
-                      name: "阿比盖尔",
-                      key: ["阿比盖尔", "Abigail"],
-                      content: "女性冒险爱好者，住在皮埃尔杂货店。性格活泼，喜欢电子游戏和矿洞探险。",
+                      name: "MVU变量初始化",
+                      key: [],
+                      content: "初始化季节、日期、体力与农场经营变量。",
                     },
                     {
-                      name: "鹈鹕镇",
-                      key: ["鹈鹕镇"],
-                      content: "这是星露谷主要的城镇地点，居民会在这里生活和举办节日。",
+                      name: "MVU变量更新规则",
+                      key: [],
+                      content: "每轮正文结束后更新变量并输出指定格式。",
                     },
                   ],
                 },
@@ -161,6 +162,24 @@
             };
           },
         };
+        if (mockMode === "friend") {
+          chatMetadata.tavern_pocket_state = {
+            schemaVersion: 6,
+            friendRequests: [
+              {
+                id: "friend-request-demo",
+                name: "亚历克斯",
+                initial: "亚",
+                color: "#78b7ac",
+                reason: "刚才聊得很开心，以后一起训练吧。",
+                signature: "下一场比赛也要赢。",
+                publicId: "ALEX-14",
+                evidenceQuote: "亚历克斯把自己的联系方式写给了旅行者。",
+                createdAt: new Date().toISOString(),
+              },
+            ],
+          };
+        }
       }
     </script>
     <script src="index.js"></script>

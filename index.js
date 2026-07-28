@@ -6,7 +6,7 @@
   const ROOT_ID = 'tavern-pocket-root';
   const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.6.0';
+  const VERSION = '0.6.1';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
 
   const clone = (value) => {
@@ -77,6 +77,13 @@
       enabled: true,
       content:
         '只有当表情包注释与角色语气、关系和当前对话自然匹配时才选择 stickerId。不要连续刷表情包，也不要使用角色不可能拥有的专属表情包。',
+    },
+    {
+      id: 'friend-request-rule',
+      name: '通讯关系与好友申请',
+      enabled: true,
+      content:
+        '卡面设定不等于 user 的通讯录。未成为联系人的角色不能直接发消息；只有正文已经证明角色与 user 相识，并且角色此刻有合理动机建立手机联系时，才可以发起好友申请。不得因为角色出现在世界书、开场说明或名单中就添加好友。',
     },
   ];
 
@@ -153,7 +160,7 @@
   };
 
   const DEFAULT_GLOBAL_SETTINGS = {
-    schemaVersion: 6,
+    schemaVersion: 7,
     theme: 'midnight',
     accent: 'blue',
     visualStyle: 'classic',
@@ -213,7 +220,7 @@
   };
 
   const DEFAULT_CHAT_STATE = {
-    schemaVersion: 5,
+    schemaVersion: 6,
     summaries: [
       {
         id: 'summary-1',
@@ -225,6 +232,9 @@
     ],
     contacts: [],
     groups: [],
+    linkedCard: null,
+    friendRequests: [],
+    dismissedFriendRequestKeys: [],
     threads: {},
     drafts: {},
     commentDrafts: {},
@@ -412,11 +422,19 @@
           })),
       }));
     if (!settings.presetLibrary.length) settings.presetLibrary = clone(DEFAULT_PRESET_LIBRARY);
+    if (previousSchemaVersion < 7) {
+      const friendRule = DEFAULT_RULES.find((rule) => rule.id === 'friend-request-rule');
+      for (const presetSet of settings.presetLibrary) {
+        if (friendRule && !presetSet.rules.some((rule) => rule.id === friendRule.id)) {
+          presetSet.rules.push(clone(friendRule));
+        }
+      }
+    }
     if (!settings.presetLibrary.some((item) => item.id === settings.activePresetId)) {
       settings.activePresetId = settings.presetLibrary[0].id;
     }
     settings.presets = activePresetRules(settings);
-    settings.schemaVersion = 6;
+    settings.schemaVersion = 7;
     return settings;
   }
 
@@ -433,6 +451,7 @@
   }
 
   function migrateChatState(state) {
+    const previousSchemaVersion = Number(state.schemaVersion) || 0;
     if (Number(state.schemaVersion) < 5) {
       const seedIds = new Set(['shen-yan', 'lin-zhou', 'xu-cheng']);
       const seedGroupIds = new Set(['group-weekend', 'group-observer']);
@@ -440,6 +459,33 @@
       state.groups = (state.groups || []).filter((group) => !seedGroupIds.has(group.id));
       for (const id of [...seedIds, ...seedGroupIds]) delete state.threads?.[id];
       state.feed = (state.feed || []).filter((item) => item.id !== 'feed-seed-1');
+    }
+    if (previousSchemaVersion < 6) {
+      const removedIds = new Set(
+        (state.contacts || [])
+          .filter(
+            (contact) =>
+              contact.sourceCharacterId &&
+              contact.characterCard &&
+              !contact.importOrigin &&
+              !state.threads?.[contact.id]?.messages?.length,
+          )
+          .map((contact) => contact.id),
+      );
+      for (const group of state.groups || []) {
+        if (group.sourceCharacterId && !group.importOrigin && !state.threads?.[group.id]?.messages?.length) {
+          removedIds.add(group.id);
+        }
+      }
+      state.contacts = (state.contacts || []).filter((contact) => !removedIds.has(contact.id));
+      state.groups = (state.groups || []).filter((group) => !removedIds.has(group.id));
+      for (const id of removedIds) {
+        delete state.threads?.[id];
+        delete state.drafts?.[id];
+      }
+      for (const group of state.groups || []) {
+        group.memberIds = (group.memberIds || []).filter((id) => !removedIds.has(id));
+      }
     }
     if (!Array.isArray(state.summaries) || !state.summaries.length) {
       state.summaries = clone(DEFAULT_CHAT_STATE.summaries);
@@ -462,11 +508,14 @@
       if (typeof contact.needsIdentityArt !== 'boolean') contact.needsIdentityArt = !contact.avatar;
     }
     state.groups ||= [];
+    state.linkedCard ||= null;
+    state.friendRequests ||= [];
+    state.dismissedFriendRequestKeys ||= [];
     state.pendingLikes ||= [];
     state.stickers ||= [];
     state.deferredForPhone ||= [];
     for (const item of state.gallery || []) item.source ||= 'ai';
-    state.schemaVersion = 5;
+    state.schemaVersion = 6;
     return state;
   }
 
@@ -877,8 +926,12 @@
 
   function homeMarkup() {
     const state = getChatState();
-    const count = batchCount();
+    const count = notificationCount();
     const character = currentCharacterCard();
+    const isLinked =
+      Boolean(state.linkedCard?.sourceId) &&
+      Boolean(character.sourceId) &&
+      state.linkedCard.sourceId === character.sourceId;
     return `
       <section class="tp-screen tp-home-screen">
         <header class="tp-home-header">
@@ -896,19 +949,23 @@
           </div>
           <div class="tp-character-card__footer">
             <small>${escapeHtml(
-              character.available
-                ? [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
-                    .filter(Boolean)
-                    .join(' · ') || '已读取基础资料'
+              isLinked
+                ? `已连接 · ${state.linkedCard.worldBookEntries?.length || 0} 条世界书设定`
+                : character.available
+                  ? [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
+                      .filter(Boolean)
+                      .join(' · ') || '已读取基础资料'
                 : '打开卡面后即可读取',
             )}</small>
             <button type="button" data-tp-action="import-current-character" ${
               character.available && !cardImportBusy ? '' : 'disabled'
             }>${
               cardImportBusy
-                ? '正在识别人物…'
+                ? '正在连接…'
                 : character.available
-                  ? '一键加入通讯录'
+                  ? isLinked
+                    ? '重新连接卡面'
+                    : '连接卡面'
                   : '未读取到卡面'
             }</button>
           </div>
@@ -968,9 +1025,44 @@
     `;
   }
 
+  function friendRequestMarkup(request) {
+    return `
+      <article class="tp-friend-request">
+        ${contactAvatarMarkup(
+          {
+            name: request.name,
+            initial: request.name?.slice(0, 1),
+            avatar: request.avatar || '',
+            color: request.color || '#a8c8c0',
+          },
+          'medium',
+        )}
+        <span>
+          <strong>${escapeHtml(request.name || '未知角色')}</strong>
+          <small>${escapeHtml(request.reason || '申请添加你为好友')}</small>
+        </span>
+        <div>
+          <button type="button" data-tp-action="reject-friend-request" data-tp-friend-request-id="${escapeAttribute(
+            request.id,
+          )}">拒绝</button>
+          <button type="button" data-tp-action="accept-friend-request" data-tp-friend-request-id="${escapeAttribute(
+            request.id,
+          )}">通过</button>
+        </div>
+      </article>
+    `;
+  }
+
   function messageListMarkup() {
     const state = getChatState();
     const query = ui.search.trim().toLowerCase();
+    const requests = (state.friendRequests || []).filter(
+      (request) =>
+        !query ||
+        `${request.name || ''} ${request.reason || ''} ${request.publicId || ''}`
+          .toLowerCase()
+          .includes(query),
+    );
     const contacts = state.contacts.filter((contact) => {
       const thread = state.threads[contact.id]?.messages || [];
       const lastText = thread.at(-1)?.text || '';
@@ -986,18 +1078,25 @@
       return !query || `${group.name} ${thread.at(-1)?.text || ''}`.toLowerCase().includes(query);
     });
 
-    if (!contacts.length && !groups.length) {
-      const isEmpty = !state.contacts.length && !state.groups.length;
+    if (!contacts.length && !groups.length && !requests.length) {
+      const isEmpty = !state.contacts.length && !state.groups.length && !state.friendRequests.length;
       return `<div class="tp-empty"><span>${isEmpty ? '＋' : '⌕'}</span><strong>${
         isEmpty ? '通讯录还是空的' : '没有找到会话'
-      }</strong><p>${isEmpty ? '回到主页读取当前卡面，或在“联系人”页手动新增。' : '换一个名字或关键词试试。'}</p>${
+      }</strong><p>${isEmpty ? '先在主页连接卡面，再手动新增联系人，或等待剧情中出现好友申请。' : '换一个名字或关键词试试。'}</p>${
         isEmpty
-          ? '<button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前卡面</button>'
+          ? '<button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">连接当前卡面</button>'
           : ''
       }</div>`;
     }
 
     return `
+      ${
+        requests.length
+          ? `<section class="tp-friend-requests"><div class="tp-section-label">新的朋友 · ${requests.length}</div>${requests
+              .map(friendRequestMarkup)
+              .join('')}</section>`
+          : ''
+      }
       <div class="tp-chat-list">
         ${contacts
           .map((contact) => {
@@ -1067,7 +1166,7 @@
     );
     const emptyContacts =
       !contacts.length && !query
-        ? `<div class="tp-empty tp-empty--compact"><span>＋</span><strong>还没有联系人</strong><p>可以读取当前卡面，也可以点击右上角“＋”手动添加。</p><button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前卡面</button></div>`
+        ? `<div class="tp-empty tp-empty--compact"><span>＋</span><strong>还没有联系人</strong><p>连接卡面不会自动加人。请点击右上角“＋”手动添加，或等待剧情中的好友申请。</p><button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">连接当前卡面</button></div>`
         : '';
     const emptyGroups =
       !groups.length && !query
@@ -1233,6 +1332,10 @@
       ),
     );
     return messages.length + posts.length + comments.length + state.pendingLikes.length;
+  }
+
+  function notificationCount() {
+    return batchCount() + (getChatState().friendRequests || []).length;
   }
 
   function communicationMarkup() {
@@ -2596,143 +2699,128 @@
     showToast(root, '个人资料已保存');
   }
 
-  function normalizedCastName(value) {
+  function normalizeContactLookup(value) {
     return String(value || '')
-      .replace(/[【】[\]〈〉《》「」『』“”"']/g, '')
-      .replace(/^(角色|人物|NPC|姓名|名称)[：:\s-]*/i, '')
-      .replace(/[（(].*?[）)]/g, '')
-      .replace(/(?:角色|人物|设定|档案|资料|条目)$/g, '')
-      .trim()
-      .slice(0, 24);
+      .normalize('NFKC')
+      .replace(/[【】[\]〈〉《》「」『』“”"'`_\-\s]/g, '')
+      .toLowerCase();
   }
 
-  function isPlausibleCharacterName(name, cardTitle = '') {
-    const value = normalizedCastName(name);
-    if (!value || value.length > 20 || value === normalizedCastName(cardTitle)) return false;
-    if (/^\d+$/.test(value)) return false;
-    const generic =
-      /^(世界观|背景|剧情|规则|系统|用户|玩家|地点|场景|城镇|村庄|农场|学校|学院|公寓|家族|组织|物品|技能|时间线|说明|前言|后记|关键词|星露谷物语)$/i;
-    return !generic.test(value);
+  function compactLinkedCard(card) {
+    let remaining = 180000;
+    const entries = [];
+    for (const entry of card.worldBookEntries || []) {
+      if (remaining <= 0 || entries.length >= 120) break;
+      const content = String(entry.content || '').slice(0, Math.min(5000, remaining));
+      remaining -= content.length;
+      entries.push({
+        id: entry.id,
+        name: String(entry.name || '').slice(0, 120),
+        keys: (entry.keys || []).slice(0, 8),
+        content,
+      });
+    }
+    return {
+      available: true,
+      sourceId: card.sourceId,
+      name: card.name,
+      description: String(card.description || '').slice(0, 16000),
+      personality: String(card.personality || '').slice(0, 12000),
+      scenario: String(card.scenario || '').slice(0, 16000),
+      firstMessage: String(card.firstMessage || '').slice(0, 12000),
+      exampleMessages: String(card.exampleMessages || '').slice(0, 16000),
+      creatorNotes: String(card.creatorNotes || '').slice(0, 10000),
+      systemPrompt: String(card.systemPrompt || '').slice(0, 12000),
+      postHistoryInstructions: String(card.postHistoryInstructions || '').slice(0, 12000),
+      worldBookEntries: entries,
+      linkedAt: new Date().toISOString(),
+    };
   }
 
-  function localCastFromCard(card) {
-    const peopleCue =
-      /(年龄|性格|外貌|身份|职业|生日|身高|发色|瞳色|喜欢|讨厌|住在|人物|角色|村民|男|女|他|她|she|he|personality|appearance|occupation)/i;
-    const seen = new Set();
-    return (card.worldBookEntries || [])
+  function characterDetailsFromLinkedCard(name, card = getChatState().linkedCard) {
+    const needle = normalizeContactLookup(name);
+    if (!needle || !card) return null;
+    const entries = (card.worldBookEntries || [])
       .map((entry) => {
-        const possibleNames = [entry.name, ...(entry.keys || [])]
-          .map(normalizedCastName)
-          .filter((name) => isPlausibleCharacterName(name, card.name));
-        const name = possibleNames[0] || '';
-        const content = String(entry.content || '').replace(/\s+/g, ' ').trim();
-        if (!name || !peopleCue.test(content) || seen.has(name.toLowerCase())) return null;
-        seen.add(name.toLowerCase());
+        const exactKey = (entry.keys || []).some((key) => normalizeContactLookup(key) === needle);
+        const titleMatch = normalizeContactLookup(entry.name) === needle;
+        const lines = String(entry.content || '').split(/\r?\n/);
+        const lineIndex = lines.findIndex((line) => normalizeContactLookup(line).includes(needle));
+        const explicitName = lines.some((line) => {
+          const match = line.match(/(?:姓名|名字|name)\s*[：:]\s*(.+)/i);
+          return match && normalizeContactLookup(match[1]).startsWith(needle);
+        });
+        const score = exactKey || titleMatch ? 3 : explicitName ? 2 : lineIndex >= 0 ? 1 : 0;
+        if (!score) return null;
+        let snippet = '';
+        if (lineIndex >= 0) {
+          let end = lines.length;
+          for (let index = lineIndex + 1; index < lines.length; index += 1) {
+            if (/^\s*[-*]\s*(?:姓名|名字|name)\s*[：:]/i.test(lines[index])) {
+              end = index;
+              break;
+            }
+          }
+          snippet = lines.slice(Math.max(0, lineIndex - 1), Math.min(end, lineIndex + 18)).join('\n');
+        } else {
+          snippet = String(entry.content || '');
+        }
         return {
-          name,
-          signature: content.split(/[。！？!?]/)[0].slice(0, 60),
-          description: content.slice(0, 2400),
+          score,
+          entryName: entry.name,
+          description: snippet.trim().slice(0, 5000),
         };
       })
       .filter(Boolean)
-      .slice(0, 40);
-  }
-
-  function cardLooksLikeWorld(card, localCast = localCastFromCard(card)) {
-    if (localCast.length >= 2) return true;
-    if ((card.worldBookEntries || []).length >= 8) return true;
-    return /(世界|物语|群像|小镇|村庄|学院|公寓|家族|合集|世界书|模拟器|RPG|游戏|城市|庄园|社区)/i.test(
-      card.name,
-    );
-  }
-
-  function normalizeCardAnalysis(value, card) {
-    const characters = (Array.isArray(value?.characters) ? value.characters : [])
-      .map((item) => ({
-        name: normalizedCastName(item?.name),
-        signature: String(item?.signature || item?.description || '')
-          .replace(/\s+/g, ' ')
-          .split(/[。！？!?]/)[0]
-          .trim()
-          .slice(0, 60),
-        description: String(item?.description || '').trim().slice(0, 2400),
-      }))
-      .filter((item) => isPlausibleCharacterName(item.name, card.name));
-    const unique = [...new Map(characters.map((item) => [item.name.toLowerCase(), item])).values()];
+      .sort((a, b) => b.score - a.score);
+    if (!entries.length) return null;
     return {
-      cardType: value?.cardType === 'world' || unique.length > 1 ? 'world' : 'single',
-      groupName: String(value?.groupName || card.name).trim().slice(0, 80) || card.name,
-      characters: unique.slice(0, 40),
+      name,
+      sourceEntryName: entries[0].entryName,
+      description: entries
+        .slice(0, 3)
+        .map((entry) => entry.description)
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, 8000),
     };
   }
 
-  async function analyzeCardCast(card) {
-    const localCast = localCastFromCard(card);
-    const localWorld = cardLooksLikeWorld(card, localCast);
-    const fallback = {
-      cardType: localWorld ? 'world' : 'single',
-      groupName: card.name,
-      characters: localWorld
-        ? localCast
-        : [{ name: card.name, signature: '', description: card.description || card.personality || '' }],
-    };
-    if (!getGlobalSettings().phoneApi.enabled) return fallback;
-    try {
-      const raw = await requestPhoneAi('card-cast', {
-        cardForAnalysis: {
-          ...card,
-          worldBookEntries: (card.worldBookEntries || []).slice(0, 120),
-        },
-      });
-      const analyzed = normalizeCardAnalysis(parseJsonLoose(raw), card);
-      if (localWorld && !analyzed.characters.length) return fallback;
-      if (localWorld) analyzed.cardType = 'world';
-      return analyzed;
-    } catch (error) {
-      console.warn(`[${MODULE_ID}] 卡面人物识别失败，已改用本地规则。`, error);
-      return fallback;
-    }
-  }
-
-  function addImportedContact(state, card, person) {
-    const sourceCharacterId =
-      person.name === card.name ? card.sourceId : `${card.sourceId || card.name}:${person.name}`;
-    const existing = state.contacts.find(
-      (contact) =>
-        (sourceCharacterId && contact.sourceCharacterId === sourceCharacterId) ||
-        contact.name.trim().toLowerCase() === person.name.trim().toLowerCase(),
+  function removeLegacyAutoImports(state, card) {
+    const source = String(card.sourceId || '');
+    if (!source) return { contacts: 0, groups: 0 };
+    const removableContacts = new Set(
+      state.contacts
+        .filter((contact) => {
+          const sourceMatches =
+            contact.sourceCharacterId === source ||
+            String(contact.sourceCharacterId || '').startsWith(`${source}:`);
+          const hasMessages = Boolean(state.threads[contact.id]?.messages?.length);
+          const hasUserOrigin = Boolean(contact.importOrigin);
+          return sourceMatches && !hasMessages && !hasUserOrigin;
+        })
+        .map((contact) => contact.id),
     );
-    if (existing) return { contact: existing, created: false };
-    const id = makeId('contact');
-    const signatureSource =
-      person.signature || person.description || card.personality || card.description || card.scenario || '';
-    const signature = String(signatureSource)
-      .replace(/\s+/g, ' ')
-      .split(/[。！？!?]/)[0]
-      .trim()
-      .slice(0, 60);
-    const contact = {
-      id,
-      name: person.name,
-      initial: person.name.slice(0, 1),
-      color: ['#78b7ac', '#b59bc7', '#94aeda', '#d39aa6'][state.contacts.length % 4],
-      signature,
-      publicId: `ID-${String(Date.now() + state.contacts.length).slice(-6)}`,
-      remark: '',
-      avatar: '',
-      background: '',
-      backgroundStyle: ['aurora', 'ocean', 'dusk', 'forest'][state.contacts.length % 4],
-      needsIdentityArt: true,
-      sourceCharacterId,
-      characterCard: {
-        ...card,
-        focusCharacter: person.name,
-        focusDescription: person.description || '',
-      },
-    };
-    state.contacts.push(contact);
-    state.threads[id] = { messages: [] };
-    return { contact, created: true };
+    const removableGroups = new Set(
+      state.groups
+        .filter(
+          (group) =>
+            group.sourceCharacterId === source &&
+            !state.threads[group.id]?.messages?.length &&
+            !group.importOrigin,
+        )
+        .map((group) => group.id),
+    );
+    state.contacts = state.contacts.filter((contact) => !removableContacts.has(contact.id));
+    state.groups = state.groups.filter((group) => !removableGroups.has(group.id));
+    for (const id of [...removableContacts, ...removableGroups]) {
+      delete state.threads[id];
+      delete state.drafts[id];
+    }
+    for (const group of state.groups) {
+      group.memberIds = (group.memberIds || []).filter((id) => !removableContacts.has(id));
+    }
+    return { contacts: removableContacts.size, groups: removableGroups.size };
   }
 
   async function importCurrentCharacter(root) {
@@ -2744,75 +2832,19 @@
     if (cardImportBusy) return;
     cardImportBusy = true;
     render(root);
-    showToast(root, '正在判断这是单人卡还是多人／世界卡…');
     try {
-      const analysis = await analyzeCardCast(card);
       const state = getChatState();
-      const imported = analysis.characters.map((person) => addImportedContact(state, card, person));
-      const contacts = imported.map((item) => item.contact);
-      const createdContacts = imported.filter((item) => item.created);
-      let group = null;
-      if (analysis.cardType === 'world') {
-        group =
-          state.groups.find(
-            (item) =>
-              item.sourceCharacterId === card.sourceId ||
-              item.name.trim().toLowerCase() === analysis.groupName.trim().toLowerCase(),
-          ) || null;
-        if (!group) {
-          const id = makeId('group');
-          group = {
-            id,
-            name: analysis.groupName || card.name,
-            initial: (analysis.groupName || card.name).slice(0, 1),
-            color: '#9eb7c9',
-            type: 'system',
-            memberIds: contacts.map((contact) => contact.id),
-            signature: contacts.length ? `${contacts.length} 位已识别角色` : '尚未识别到可加入的角色',
-            avatar: '',
-            sourceCharacterId: card.sourceId,
-            characterCard: card,
-          };
-          state.groups.push(group);
-          state.threads[id] = { messages: [] };
-        } else {
-          group.memberIds = [...new Set([...(group.memberIds || []), ...contacts.map((contact) => contact.id)])];
-          group.signature = group.memberIds.length
-            ? `${group.memberIds.length} 位已识别角色`
-            : '尚未识别到可加入的角色';
-        }
-      }
+      const removed = removeLegacyAutoImports(state, card);
+      state.linkedCard = compactLinkedCard(card);
       saveChatState();
-      ui.view = 'communication';
-      ui.commTab = 'contacts';
-      ui.contactProfileId = analysis.cardType === 'single' ? contacts[0]?.id || null : null;
       render(root);
-      if (analysis.cardType === 'world') {
-        showToast(
-          root,
-          contacts.length
-            ? `已识别 ${contacts.length} 位角色，并建立群聊“${group?.name || card.name}”`
-            : `已把“${card.name}”建立为群聊；暂未从卡面中识别到具体人物`,
-        );
-      } else if (contacts[0]) {
-        showToast(
-          root,
-          createdContacts.length ? `已加入联系人：“${contacts[0].name}”` : `“${contacts[0].name}”已经在通讯录中`,
-        );
-      }
-      const settings = getGlobalSettings();
-      if (
-        analysis.cardType === 'single' &&
-        createdContacts[0] &&
-        settings.phoneApi.enabled &&
-        settings.imageGeneration.enabled &&
-        settings.imageGeneration.autoContactArt
-      ) {
-        await runCoordinator(root, 'contact-art', {
-          contactId: createdContacts[0].contact.id,
-          artKind: 'avatar',
-        });
-      }
+      const cleaned = removed.contacts + removed.groups;
+      showToast(
+        root,
+        cleaned
+          ? `已连接卡面“${card.name}”，并清理 ${cleaned} 个旧版空白误导入项目`
+          : `已连接卡面“${card.name}”；没有自动创建联系人或群聊`,
+      );
     } finally {
       cardImportBusy = false;
       render(root);
@@ -2834,6 +2866,8 @@
     const backgroundStyle = root.querySelector('#tp-modal-contact-wall')?.value || 'aurora';
     const uploadedAvatar = ui.modal?.uploads?.avatar || '';
     const uploadedBackground = ui.modal?.uploads?.background || '';
+    const linkedCard = state.linkedCard;
+    const linkedDetails = characterDetailsFromLinkedCard(name, linkedCard);
     if (existing) {
       existing.name = name;
       existing.initial = name.slice(0, 1);
@@ -2841,6 +2875,16 @@
       existing.publicId = publicId || existing.publicId;
       existing.remark = remark;
       existing.backgroundStyle = backgroundStyle;
+      if (linkedDetails && linkedCard) {
+        existing.sourceCharacterId = `${linkedCard.sourceId || linkedCard.name}:${name}`;
+        existing.characterCard = {
+          ...linkedCard,
+          focusCharacter: name,
+          focusDescription: linkedDetails.description,
+          sourceEntryName: linkedDetails.sourceEntryName,
+        };
+        existing.importOrigin ||= 'manual';
+      }
       if (uploadedAvatar) existing.avatar = uploadedAvatar;
       if (uploadedBackground) existing.background = uploadedBackground;
     } else {
@@ -2858,15 +2902,30 @@
         background: uploadedBackground,
         backgroundStyle,
         needsIdentityArt: !uploadedAvatar,
-        sourceCharacterId: '',
-        characterCard: null,
+        sourceCharacterId:
+          linkedDetails && linkedCard ? `${linkedCard.sourceId || linkedCard.name}:${name}` : '',
+        characterCard:
+          linkedDetails && linkedCard
+            ? {
+                ...linkedCard,
+                focusCharacter: name,
+                focusDescription: linkedDetails.description,
+                sourceEntryName: linkedDetails.sourceEntryName,
+              }
+            : null,
+        importOrigin: 'manual',
       });
       state.threads[id] = { messages: [] };
     }
     saveChatState();
     closeModal(root);
     render(root);
-    showToast(root, existing ? `已更新“${name}”` : `已添加联系人“${name}”`);
+    showToast(
+      root,
+      linkedDetails
+        ? `${existing ? '已更新' : '已添加'}“${name}”，并关联卡面中的角色设定`
+        : `${existing ? '已更新' : '已添加'}联系人“${name}”`,
+    );
     const settings = getGlobalSettings();
     if (
       !existing &&
@@ -2879,6 +2938,92 @@
         await runCoordinator(root, 'contact-art', { contactId: savedId, artKind: 'background' });
       }, 80);
     }
+  }
+
+  function acceptFriendRequest(root, requestId) {
+    const state = getChatState();
+    const request = state.friendRequests.find((item) => item.id === requestId);
+    if (!request) return;
+    let contact = state.contacts.find(
+      (item) => normalizeContactLookup(item.name) === normalizeContactLookup(request.name),
+    );
+    let created = false;
+    if (!contact) {
+      const linkedDetails = characterDetailsFromLinkedCard(request.name, state.linkedCard);
+      const id = makeId('contact');
+      contact = {
+        id,
+        name: request.name,
+        initial: request.name.slice(0, 1),
+        color: ['#78b7ac', '#b59bc7', '#94aeda', '#d39aa6'][state.contacts.length % 4],
+        signature: String(request.signature || '').slice(0, 160),
+        publicId: String(request.publicId || `ID-${String(Date.now()).slice(-6)}`).slice(0, 60),
+        remark: '',
+        avatar: request.avatar || '',
+        background: '',
+        backgroundStyle: ['aurora', 'ocean', 'dusk', 'forest'][state.contacts.length % 4],
+        needsIdentityArt: !request.avatar,
+        sourceCharacterId: state.linkedCard
+          ? `${state.linkedCard.sourceId || state.linkedCard.name}:${request.name}`
+          : '',
+        characterCard:
+          linkedDetails && state.linkedCard
+            ? {
+                ...state.linkedCard,
+                focusCharacter: request.name,
+                focusDescription: linkedDetails.description,
+                sourceEntryName: linkedDetails.sourceEntryName,
+              }
+            : null,
+        importOrigin: 'friend-request',
+      };
+      state.contacts.push(contact);
+      state.threads[id] = { messages: [] };
+      created = true;
+    }
+    state.friendRequests = state.friendRequests.filter((item) => item.id !== requestId);
+    state.dismissedFriendRequestKeys = state.dismissedFriendRequestKeys.filter(
+      (key) => key !== normalizeContactLookup(request.name),
+    );
+    addPendingEvent({
+      type: 'friend-added',
+      actorId: contact.id,
+      actorName: contact.name,
+      text: `user 通过了 ${contact.name} 的好友申请`,
+    });
+    saveChatState();
+    render(root);
+    showToast(root, created ? `已通过“${contact.name}”的好友申请` : `“${contact.name}”已经是联系人`);
+
+    const settings = getGlobalSettings();
+    if (
+      created &&
+      settings.phoneApi.enabled &&
+      settings.imageGeneration.enabled &&
+      settings.imageGeneration.autoContactArt
+    ) {
+      window.setTimeout(() => runCoordinator(root, 'contact-art', { contactId: contact.id, artKind: 'avatar' }), 80);
+    }
+  }
+
+  function rejectFriendRequest(root, requestId) {
+    const state = getChatState();
+    const request = state.friendRequests.find((item) => item.id === requestId);
+    if (!request) return;
+    const key = normalizeContactLookup(request.name);
+    state.friendRequests = state.friendRequests.filter((item) => item.id !== requestId);
+    if (key && !state.dismissedFriendRequestKeys.includes(key)) {
+      state.dismissedFriendRequestKeys.push(key);
+      state.dismissedFriendRequestKeys = state.dismissedFriendRequestKeys.slice(-80);
+    }
+    addPendingEvent({
+      type: 'friend-request-rejected',
+      actorName: request.name,
+      text: `user 没有通过 ${request.name} 的好友申请`,
+    });
+    saveChatState();
+    render(root);
+    showToast(root, `已拒绝“${request.name}”的好友申请`);
   }
 
   function saveGroupFromModal(root) {
@@ -3220,24 +3365,6 @@
 
   function coordinatorSystemPrompt(purpose) {
     const settings = getGlobalSettings();
-    if (purpose === 'card-cast') {
-      return `你负责分析一张 SillyTavern 卡面，判断它是单人角色卡，还是包含多名角色的世界卡／群像卡。
-
-只输出一个 JSON 对象：
-{
-  "cardType": "single或world",
-  "groupName": "多人卡建议使用的群聊名称",
-  "characters": [
-    {"name":"角色真实姓名","signature":"适合作为社交签名的一句简短概括","description":"只属于该角色的人设摘要"}
-  ]
-}
-
-必须遵守：
-1. 作品名、游戏名、世界名、地点名和卡面标题不能冒充人物姓名。例如《星露谷物语》是群聊/世界名称，不是联系人。
-2. 从 description、personality、scenario、开场白和 worldBookEntries 中尽量识别有明确姓名的人物。
-3. 单人卡返回 single 和一名角色；多人／世界卡返回 world，可返回零名或多名角色。
-4. 不确定某条目是否是人物时不要强行加入。不要输出解释、Markdown 或 JSON 之外的文字。`;
-    }
     const rules = activePresetRules(settings)
       .filter((preset) => preset.enabled)
       .map((preset, index) => `${index + 1}. ${preset.name}：${preset.content}`)
@@ -3277,13 +3404,23 @@ ${imageBook}
   "recalls": [{"contactId或groupId":"对应ID","messageId":"要撤回的角色消息ID"}],
   "posts": [{"authorId":"角色ID","text":"动态正文"}],
   "comments": [{"feedId":"动态ID","authorId":"角色ID","text":"评论"}],
-  "groups": [{"name":"群名","type":"system或observer","memberIds":["角色ID"]}],
+  "groups": [{"name":"群名","type":"system或observer","memberIds":["角色ID"],"evidenceQuote":"从 recentStory 原样复制、能证明建群或群聊存在的短句"}],
+  "friendRequests": [{"name":"角色真实姓名","reason":"角色展示给 user 的申请理由","signature":"可选的个性签名","publicId":"可选的公开ID","evidenceQuote":"从 recentStory 原样复制、能证明双方已经相识的短句"}],
   "profileUpdates": [{"contactId":"角色ID","publicId":"极低频修改","signature":"可选","avatarGalleryId":null,"backgroundGalleryId":null}],
   "summary": null
 }
 
 指定楼层总结任务输出：
 {"summary":"合并旧总结和新内容后的精简总结"}
+
+通讯关系是硬性边界：
+1. 卡面或世界书里出现过角色，不代表 user 认识她，也不代表双方有联系方式。
+2. 不在 contacts 中的角色不能直接发送消息、发布可被 user 看见的好友动态或被加入群聊。
+3. 只有 recentStory 已明确显示该角色和 user 真实见过、交流过，并且此刻有合理动机建立手机联系时，才可写入 friendRequests。
+4. evidenceQuote 必须从 recentStory 原样摘录，不能编造；证据不足时 friendRequests 必须为空。
+5. 好友申请只是一项等待玩家确认的申请。系统不得在玩家确认前自动创建联系人。
+6. 仅仅出现在开场介绍、角色名单、世界书条目或旁白设定中，不构成相识证据。
+7. groups 只能使用已经存在于 contacts 中的 memberIds，并且正文必须明确发生了建群、拉群或存在该群聊；不能因为卡面是多人卡就创建同名群聊。
 
 没有合理行动时数组必须为空。不得让不存在的角色行动。不得把解释性文字写在 JSON 外面。
 如果生图总开关已开启且确实需要图片，可以在 JSON 后额外输出一个或多个完整标签：
@@ -3297,7 +3434,14 @@ ${imageBook}
     return {
       purpose,
       userProfile: getGlobalSettings().profile,
-      characterCard: currentCharacterCard(true),
+      characterCard: state.linkedCard || currentCharacterCard(true),
+      cardConnection: state.linkedCard
+        ? {
+            name: state.linkedCard.name,
+            sourceId: state.linkedCard.sourceId,
+            linkedAt: state.linkedCard.linkedAt,
+          }
+        : null,
       contacts: state.contacts.map((contact) => ({
         id: contact.id,
         name: contact.name,
@@ -3310,6 +3454,8 @@ ${imageBook}
         characterCard: contact.characterCard || null,
       })),
       groups: state.groups,
+      pendingFriendRequests: state.friendRequests,
+      dismissedFriendRequestKeys: state.dismissedFriendRequestKeys,
       availableStickers: state.stickers.map((sticker) => ({
         id: sticker.id,
         note: sticker.note,
@@ -3494,6 +3640,7 @@ ${imageBook}
       posts: Array.isArray(data.posts) ? data.posts : [],
       comments: Array.isArray(data.comments) ? data.comments : [],
       groups: Array.isArray(data.groups) ? data.groups : [],
+      friendRequests: Array.isArray(data.friendRequests) ? data.friendRequests : [],
       profileUpdates: Array.isArray(data.profileUpdates) ? data.profileUpdates : [],
       summary: typeof data.summary === 'string' ? data.summary : null,
       imageJobs: jobs,
@@ -3509,6 +3656,7 @@ ${imageBook}
       posts: [],
       comments: [],
       groups: [],
+      friendRequests: [],
       profileUpdates: [],
       summary: null,
       imageJobs: [],
@@ -3568,6 +3716,35 @@ ${imageBook}
       createdAt: new Date().toISOString(),
       ...event,
     });
+  }
+
+  function storyEvidenceIsValid(evidenceQuote) {
+    const evidence = String(evidenceQuote || '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (evidence.length < 6 || evidence.length > 160) return false;
+    const story = recentStoryMessages()
+      .map((message) => message.content)
+      .join('\n')
+      .replace(/\s+/g, ' ');
+    return story.includes(evidence);
+  }
+
+  function friendRequestEvidenceIsValid(request) {
+    const name = String(request?.name || '').trim();
+    if (!name || !storyEvidenceIsValid(request.evidenceQuote)) return false;
+    if (
+      /^(世界观|角色速览|速览|设定|规则|系统|MVU|变量|输出格式|初始化|星露谷物语)$/i.test(
+        name,
+      )
+    ) {
+      return false;
+    }
+    const story = recentStoryMessages()
+      .map((message) => message.content)
+      .join('\n')
+      .replace(/\s+/g, ' ');
+    return normalizeContactLookup(story).includes(normalizeContactLookup(name));
   }
 
   async function applyCoordinatorResult(result, options = {}) {
@@ -3674,9 +3851,31 @@ ${imageBook}
       });
     }
 
+    for (const request of (result.friendRequests || []).slice(0, 3)) {
+      const name = String(request.name || '').trim().slice(0, 80);
+      const key = normalizeContactLookup(name);
+      const exists =
+        state.contacts.some((contact) => normalizeContactLookup(contact.name) === key) ||
+        state.friendRequests.some((item) => normalizeContactLookup(item.name) === key) ||
+        state.dismissedFriendRequestKeys.includes(key);
+      if (!key || exists || !friendRequestEvidenceIsValid(request)) continue;
+      state.friendRequests.push({
+        id: makeId('friend-request'),
+        name,
+        initial: name.slice(0, 1),
+        color: ['#78b7ac', '#b59bc7', '#94aeda', '#d39aa6'][state.friendRequests.length % 4],
+        reason: String(request.reason || '申请添加你为好友').trim().slice(0, 180),
+        signature: String(request.signature || '').trim().slice(0, 160),
+        publicId: String(request.publicId || '').trim().slice(0, 60),
+        evidenceQuote: String(request.evidenceQuote || '').trim().slice(0, 160),
+        sourceCardId: state.linkedCard?.sourceId || '',
+        createdAt: new Date().toISOString(),
+      });
+    }
+
     for (const groupData of result.groups || []) {
       const memberIds = (groupData.memberIds || []).filter((id) => contactById(id));
-      if (!groupData.name || memberIds.length < 2) continue;
+      if (!groupData.name || memberIds.length < 2 || !storyEvidenceIsValid(groupData.evidenceQuote)) continue;
       const id = makeId('group');
       state.groups.push({
         id,
@@ -4225,6 +4424,8 @@ ${imageBook}
         if (event.type === 'comment') return `${event.actorName} 评论动态：${event.text}`;
         if (event.type === 'image') return `${event.actorName}：${event.text}`;
         if (event.type === 'profile-update') return `${event.actorName}${event.text}`;
+        if (event.type === 'friend-added') return event.text;
+        if (event.type === 'friend-request-rejected') return event.text;
         return `${event.actorName || '手机'}：${event.text || ''}`;
       })
       .join('\n');
@@ -4930,6 +5131,12 @@ ${imageBook}
     if (action === 'save-profile') return saveProfileFromModal(root);
     if (action === 'save-contact') return saveContactFromModal(root);
     if (action === 'save-group') return saveGroupFromModal(root);
+    if (action === 'accept-friend-request') {
+      return acceptFriendRequest(root, button.dataset.tpFriendRequestId);
+    }
+    if (action === 'reject-friend-request') {
+      return rejectFriendRequest(root, button.dataset.tpFriendRequestId);
+    }
     if (action === 'shuffle-contact-wall') {
       const select = root.querySelector('#tp-modal-contact-wall');
       if (!select) return;

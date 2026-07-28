@@ -761,6 +761,72 @@
   padding-bottom: 16px;
 }
 
+.tp-friend-requests {
+  border-bottom: 1px solid var(--tp-border);
+  margin-bottom: 6px;
+  padding: 4px 14px 12px;
+}
+
+.tp-friend-requests .tp-section-label {
+  padding-left: 6px;
+}
+
+.tp-friend-request {
+  align-items: center;
+  background: color-mix(in srgb, var(--tp-panel) 88%, var(--tp-accent));
+  border: 1px solid var(--tp-border);
+  border-radius: 15px;
+  display: grid;
+  gap: 8px;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  margin-bottom: 8px;
+  min-height: 72px;
+  padding: 9px 10px;
+}
+
+.tp-friend-request > span {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tp-friend-request strong {
+  font-size: 12px;
+}
+
+.tp-friend-request small {
+  color: var(--tp-muted);
+  display: -webkit-box;
+  font-size: 8px;
+  line-height: 1.45;
+  margin-top: 2px;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.tp-friend-request > div {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tp-friend-request > div button {
+  background: var(--tp-panel-strong);
+  border: 1px solid var(--tp-border);
+  border-radius: 8px;
+  color: var(--tp-text-soft);
+  font-size: 8px;
+  min-height: 25px;
+  padding: 3px 8px;
+}
+
+.tp-friend-request > div button:last-child {
+  background: var(--tp-accent);
+  border-color: transparent;
+  color: #fff;
+}
+
 .tp-chat-row {
   align-items: center;
   background: transparent;
