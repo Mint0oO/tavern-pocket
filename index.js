@@ -6,7 +6,7 @@
   const ROOT_ID = 'tavern-pocket-root';
   const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.5.0';
+  const VERSION = '0.6.0';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
 
   const clone = (value) => {
@@ -80,6 +80,14 @@
     },
   ];
 
+  const DEFAULT_PRESET_LIBRARY = [
+    {
+      id: 'preset-set-default',
+      name: '默认预设',
+      rules: clone(DEFAULT_RULES),
+    },
+  ];
+
   const DEFAULT_REGEX_RULES = [
     {
       id: 'hide-think',
@@ -134,17 +142,28 @@
         content:
           '需要生图时，仅在 JSON 结果之后输出完整标记：[IMAGE]{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"完整提示词"}[/IMAGE]。不需要时不得输出标记。',
       },
+      {
+        id: 'image-prompt-example',
+        name: '生图 Prompt 示例',
+        enabled: true,
+        content:
+          '示例：[IMAGE]{"authorId":"角色ID","destination":"dynamic","prompt":"一张自然随手拍的生活照片，角色靠在傍晚便利店的玻璃窗边，半身构图，暖色店内灯光与微蓝暮色交叠，神情放松，衣着、发色和瞳色严格符合角色卡，手机摄影质感，轻微景深，无文字，无水印"}[/IMAGE]。实际输出时要根据剧情改写主体、动作、服装、环境、构图、光线和氛围，不能照抄示例。',
+      },
     ],
   };
 
   const DEFAULT_GLOBAL_SETTINGS = {
-    schemaVersion: 5,
+    schemaVersion: 6,
     theme: 'midnight',
     accent: 'blue',
     visualStyle: 'classic',
     wallpaper: '',
     launcherVisible: true,
     windowPosition: {
+      x: null,
+      y: null,
+    },
+    launcherPosition: {
       x: null,
       y: null,
     },
@@ -188,6 +207,8 @@
     },
     regexRules: clone(DEFAULT_REGEX_RULES),
     presets: clone(DEFAULT_RULES),
+    presetLibrary: clone(DEFAULT_PRESET_LIBRARY),
+    activePresetId: 'preset-set-default',
     imageWorldBook: clone(DEFAULT_IMAGE_WORLD_BOOK),
   };
 
@@ -228,6 +249,8 @@
   let navObserver = null;
   let resizeHandler = null;
   let coordinatorBusy = false;
+  let cardImportBusy = false;
+  let launcherDraggedRecently = false;
   let queuedStoryPayload = null;
   const runtimeListeners = [];
   const apiRuntime = {
@@ -326,6 +349,7 @@
   }
 
   function migrateGlobalSettings(settings) {
+    const previousSchemaVersion = Number(settings.schemaVersion) || 0;
     if (Number(settings.schemaVersion) < 3) {
       if (settings.imageApi?.enabled) settings.imageGeneration.enabled = true;
       if (typeof settings.imagePromptBook === 'string' && settings.imagePromptBook.trim()) {
@@ -354,8 +378,58 @@
     settings.wallpaper ||= '';
     if (typeof settings.launcherVisible !== 'boolean') settings.launcherVisible = true;
     settings.windowPosition ||= { x: null, y: null };
-    settings.schemaVersion = 5;
+    settings.launcherPosition ||= { x: null, y: null };
+    if (previousSchemaVersion < 6 && Array.isArray(settings.presets) && settings.presets.length) {
+      settings.presetLibrary = [
+        {
+          id: 'preset-set-default',
+          name: '默认预设',
+          rules: clone(settings.presets),
+        },
+      ];
+      settings.activePresetId = 'preset-set-default';
+    } else if (!Array.isArray(settings.presetLibrary) || !settings.presetLibrary.length) {
+      settings.presetLibrary = [
+        {
+          id: 'preset-set-default',
+          name: '默认预设',
+          rules: clone(Array.isArray(settings.presets) && settings.presets.length ? settings.presets : DEFAULT_RULES),
+        },
+      ];
+    }
+    settings.presetLibrary = settings.presetLibrary
+      .filter((item) => item && Array.isArray(item.rules))
+      .map((item, index) => ({
+        id: String(item.id || makeId(`preset-set-${index}`)),
+        name: String(item.name || `预设 ${index + 1}`),
+        rules: item.rules
+          .filter((rule) => rule && rule.content)
+          .map((rule, ruleIndex) => ({
+            id: String(rule.id || makeId(`preset-${ruleIndex}`)),
+            name: String(rule.name || `规则 ${ruleIndex + 1}`),
+            enabled: rule.enabled !== false,
+            content: String(rule.content),
+          })),
+      }));
+    if (!settings.presetLibrary.length) settings.presetLibrary = clone(DEFAULT_PRESET_LIBRARY);
+    if (!settings.presetLibrary.some((item) => item.id === settings.activePresetId)) {
+      settings.activePresetId = settings.presetLibrary[0].id;
+    }
+    settings.presets = activePresetRules(settings);
+    settings.schemaVersion = 6;
     return settings;
+  }
+
+  function activePresetSet(settings = getGlobalSettings()) {
+    return (
+      settings.presetLibrary?.find((item) => item.id === settings.activePresetId) ||
+      settings.presetLibrary?.[0] ||
+      null
+    );
+  }
+
+  function activePresetRules(settings = getGlobalSettings()) {
+    return activePresetSet(settings)?.rules || settings.presets || [];
   }
 
   function migrateChatState(state) {
@@ -588,6 +662,39 @@
     return `${names.slice(0, 3).join('、')}${names.length > 3 ? '…' : ''}`;
   }
 
+  function collectCharacterBookEntries(character) {
+    const candidates = [
+      character?.character_book?.entries,
+      character?.characterBook?.entries,
+      character?.data?.character_book?.entries,
+      character?.data?.characterBook?.entries,
+      character?.world_info?.entries,
+      character?.worldInfo?.entries,
+      character?.data?.extensions?.world_info?.entries,
+      character?.data?.extensions?.worldInfo?.entries,
+    ];
+    const source = candidates.find(Array.isArray) || [];
+    return source
+      .filter((entry) => entry && (entry.content || entry.name || entry.comment || entry.key))
+      .slice(0, 240)
+      .map((entry, index) => ({
+        id: String(entry.id ?? entry.uid ?? index),
+        name: String(
+          entry.name ||
+            entry.comment ||
+            (Array.isArray(entry.key) ? entry.key[0] : entry.key) ||
+            `条目 ${index + 1}`,
+        )
+          .trim()
+          .slice(0, 120),
+        keys: (Array.isArray(entry.key) ? entry.key : [entry.key])
+          .filter(Boolean)
+          .map((key) => String(key).trim().slice(0, 80))
+          .slice(0, 8),
+        content: String(entry.content || '').trim().slice(0, 8000),
+      }));
+  }
+
   function currentCharacterCard(includeFull = false) {
     const context = getContext();
     const character =
@@ -622,6 +729,7 @@
         postHistoryInstructions: clip(
           character.post_history_instructions || character.postHistoryInstructions,
         ),
+        worldBookEntries: collectCharacterBookEntries(character),
       });
     }
     return card;
@@ -632,7 +740,7 @@
       card.personality ||
       card.description ||
       card.scenario ||
-      (card.available ? '角色卡已读取，可以加入通讯录。' : '请先在 SillyTavern 中打开一张角色卡。');
+      (card.available ? '卡面已读取，可以识别人物并加入通讯录。' : '请先在 SillyTavern 中打开一张卡面。');
     return String(source).replace(/\s+/g, ' ').trim().slice(0, 96);
   }
 
@@ -708,12 +816,11 @@
   function pocketIconMarkup(className = '') {
     return `
       <svg class="tp-pocket-icon ${escapeAttribute(className)}" viewBox="0 0 48 48" aria-hidden="true">
-        <rect x="11.5" y="5.5" width="25" height="37" rx="8"></rect>
-        <path d="M17 18.5c0-3 2.5-5.5 5.5-5.5h3c3 0 5.5 2.5 5.5 5.5v2c0 3-2.5 5.5-5.5 5.5H23l-4.8 3 .9-4.2A5.47 5.47 0 0 1 17 20.5z"></path>
-        <circle cx="21.2" cy="19.5" r="1"></circle>
-        <circle cx="24" cy="19.5" r="1"></circle>
-        <circle cx="26.8" cy="19.5" r="1"></circle>
-        <path d="M21 37.5h6"></path>
+        <path d="M9 15.5C9 10.8 12.8 7 17.5 7h13C35.2 7 39 10.8 39 15.5v9C39 29.2 35.2 33 30.5 33H22l-8.5 6 .9-7.4A8.5 8.5 0 0 1 9 23.7z"></path>
+        <circle cx="18" cy="20" r="1.7"></circle>
+        <circle cx="24" cy="20" r="1.7"></circle>
+        <circle cx="30" cy="20" r="1.7"></circle>
+        <path d="m35.5 6 .9 2.3L39 9.2l-2.6.9-.9 2.4-.9-2.4-2.6-.9 2.6-.9z"></path>
       </svg>
     `;
   }
@@ -782,7 +889,7 @@
         </header>
 
         <section class="tp-character-card">
-          <span class="tp-character-card__mark">角色卡</span>
+          <span class="tp-character-card__mark">卡面</span>
           <div>
             <strong>${escapeHtml(character.name)}</strong>
             <p>${escapeHtml(characterCardSummary(character))}</p>
@@ -793,11 +900,17 @@
                 ? [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
                     .filter(Boolean)
                     .join(' · ') || '已读取基础资料'
-                : '打开角色卡后即可读取',
+                : '打开卡面后即可读取',
             )}</small>
             <button type="button" data-tp-action="import-current-character" ${
-              character.available ? '' : 'disabled'
-            }>${character.available ? '一键加入通讯录' : '未读取到角色卡'}</button>
+              character.available && !cardImportBusy ? '' : 'disabled'
+            }>${
+              cardImportBusy
+                ? '正在识别人物…'
+                : character.available
+                  ? '一键加入通讯录'
+                  : '未读取到卡面'
+            }</button>
           </div>
         </section>
 
@@ -877,9 +990,9 @@
       const isEmpty = !state.contacts.length && !state.groups.length;
       return `<div class="tp-empty"><span>${isEmpty ? '＋' : '⌕'}</span><strong>${
         isEmpty ? '通讯录还是空的' : '没有找到会话'
-      }</strong><p>${isEmpty ? '回到主页读取当前角色卡，或在“联系人”页手动新增。' : '换一个名字或关键词试试。'}</p>${
+      }</strong><p>${isEmpty ? '回到主页读取当前卡面，或在“联系人”页手动新增。' : '换一个名字或关键词试试。'}</p>${
         isEmpty
-          ? '<button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前角色卡</button>'
+          ? '<button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前卡面</button>'
           : ''
       }</div>`;
     }
@@ -954,7 +1067,7 @@
     );
     const emptyContacts =
       !contacts.length && !query
-        ? `<div class="tp-empty tp-empty--compact"><span>＋</span><strong>还没有联系人</strong><p>可以读取当前角色卡，也可以点击右上角“＋”手动添加。</p><button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前角色卡</button></div>`
+        ? `<div class="tp-empty tp-empty--compact"><span>＋</span><strong>还没有联系人</strong><p>可以读取当前卡面，也可以点击右上角“＋”手动添加。</p><button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前卡面</button></div>`
         : '';
     const emptyGroups =
       !groups.length && !query
@@ -1590,7 +1703,7 @@
           ${settingsSection(
             'image-book',
             '生图世界书',
-            '界面编辑纯文本，文件使用 JSON',
+            '生图规则、标记与 Prompt 示例',
             imageBookMarkup(settings),
           )}
           ${settingsSection('context', '上下文', '正文条数与小总结发送方式', contextSettingsMarkup(settings))}
@@ -1862,16 +1975,32 @@
   }
 
   function presetSettingsMarkup(settings) {
+    const activeSet = activePresetSet(settings);
+    const rules = activeSet?.rules || [];
     return `
       <div class="tp-settings-tools" aria-label="预设文件操作">
         <label title="载入预设" aria-label="载入预设">${iconMarkup('import')}<input hidden type="file" accept="application/json,.json" data-tp-import-presets /></label>
         <button type="button" title="导出预设" aria-label="导出预设" data-tp-action="export-presets">${iconMarkup(
           'export',
         )}</button>
-        <span>预设中的规则会真实发送给手机主 AI，并且都可以单独修改。</span>
+        <select class="tp-preset-selector" data-tp-action="select-preset-set" aria-label="选择正在使用的预设">
+          ${(settings.presetLibrary || [])
+            .map(
+              (item) =>
+                `<option value="${escapeAttribute(item.id)}" ${
+                  item.id === activeSet?.id ? 'selected' : ''
+                }>${escapeHtml(item.name)}</option>`,
+            )
+            .join('')}
+        </select>
+        <button type="button" title="新建预设" aria-label="新建预设" data-tp-action="add-preset-set">＋</button>
+        <button type="button" title="删除当前预设" aria-label="删除当前预设" data-tp-action="delete-preset-set">×</button>
       </div>
+      <div class="tp-inline-note">当前启用“${escapeHtml(
+        activeSet?.name || '默认预设',
+      )}”。这里的规则会真实发送给手机主 AI。</div>
       <div class="tp-config-list">
-        ${settings.presets
+        ${rules
           .map(
             (preset) => `
               <article class="tp-config-row">
@@ -1896,26 +2025,44 @@
   }
 
   function imageBookMarkup(settings) {
+    const entries = settings.imageWorldBook?.entries || [];
     return `
-      <label class="tp-field">
+      <div class="tp-setting-title">
         <span><strong>默认生图世界书</strong><small>${
           settings.imageGeneration.enabled
             ? '总开关已启用，启用的条目会发送给手机主 AI。'
             : '总开关已关闭，这份世界书不会占用 Token。'
         }</small></span>
-        <textarea class="tp-code-editor tp-code-editor--large" data-tp-image-worldbook-text>${escapeHtml(
-          imageWorldBookText(settings.imageWorldBook),
-        )}</textarea>
-      </label>
-      <div class="tp-settings-tools tp-settings-tools--center" aria-label="生图世界书文件操作">
+      </div>
+      <div class="tp-settings-tools" aria-label="生图世界书文件操作">
         <label title="载入生图世界书" aria-label="载入生图世界书">${iconMarkup('import')}<input hidden type="file" accept="application/json,.json" data-tp-import-image-book /></label>
-        <button type="button" title="保存生图世界书" aria-label="保存生图世界书" data-tp-action="save-image-book">${iconMarkup(
-          'save',
-        )}</button>
         <button type="button" title="导出生图世界书" aria-label="导出生图世界书" data-tp-action="export-image-book">${iconMarkup(
           'export',
         )}</button>
+        <span>每条规则都可以单独开启、修改或删除。</span>
       </div>
+      <div class="tp-config-list">
+        ${entries
+          .map(
+            (entry) => `
+              <article class="tp-config-row">
+                <label class="tp-switch"><input type="checkbox" data-tp-action="toggle-image-rule" data-tp-image-rule-id="${escapeAttribute(
+                  entry.id,
+                )}" ${entry.enabled !== false ? 'checked' : ''} /><span></span></label>
+                <button type="button" data-tp-action="edit-image-rule" data-tp-image-rule-id="${escapeAttribute(
+                  entry.id,
+                )}"><strong>${escapeHtml(entry.name)}</strong><small>${escapeHtml(
+                  entry.content.slice(0, 46),
+                )}${entry.content.length > 46 ? '…' : ''}</small></button>
+                <button class="tp-icon-danger" type="button" data-tp-action="delete-image-rule" data-tp-image-rule-id="${escapeAttribute(
+                  entry.id,
+                )}" aria-label="删除生图规则">×</button>
+              </article>
+            `,
+          )
+          .join('')}
+      </div>
+      <button class="tp-secondary-button tp-full-button" type="button" data-tp-action="add-image-rule">＋ 新增生图规则</button>
       <div class="tp-inline-note">完整生图标记固定为 <strong>[IMAGE]...[/IMAGE]</strong>。只有检测到完整标记时，提示词才会送往生图模块。</div>
     `;
   }
@@ -1990,6 +2137,7 @@
 
     requestAnimationFrame(() => {
       applySavedWindowPosition(root);
+      applySavedLauncherPosition(root);
       refreshApiStatus(root);
       const messages = root.querySelector('[data-tp-thread-messages]');
       if (messages) messages.scrollTop = messages.scrollHeight;
@@ -2038,6 +2186,78 @@
     showToast(root, '电脑端窗口位置已恢复默认');
   }
 
+  function applySavedLauncherPosition(root) {
+    const launcher = root?.querySelector('.tp-launcher');
+    if (!launcher) return;
+    const position = getGlobalSettings().launcherPosition || {};
+    if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+      launcher.classList.remove('is-positioned');
+      launcher.style.removeProperty('left');
+      launcher.style.removeProperty('top');
+      launcher.style.removeProperty('right');
+      launcher.style.removeProperty('bottom');
+      return;
+    }
+    const rect = launcher.getBoundingClientRect();
+    const width = rect.width || 60;
+    const height = rect.height || 60;
+    const x = Math.max(6, Math.min(position.x, window.innerWidth - width - 6));
+    const y = Math.max(6, Math.min(position.y, window.innerHeight - height - 6));
+    launcher.classList.add('is-positioned');
+    launcher.style.left = `${x}px`;
+    launcher.style.top = `${y}px`;
+    launcher.style.right = 'auto';
+    launcher.style.bottom = 'auto';
+  }
+
+  function bindLauncherDragging(root) {
+    const launcher = root.querySelector('.tp-launcher');
+    if (!launcher) return;
+    launcher.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      const rect = launcher.getBoundingClientRect();
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const offsetX = startX - rect.left;
+      const offsetY = startY - rect.top;
+      let moved = false;
+      launcher.setPointerCapture?.(event.pointerId);
+
+      const move = (moveEvent) => {
+        if (!moved && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < 5) return;
+        moved = true;
+        launcher.classList.add('is-positioned', 'is-dragging');
+        const x = Math.max(6, Math.min(moveEvent.clientX - offsetX, window.innerWidth - rect.width - 6));
+        const y = Math.max(6, Math.min(moveEvent.clientY - offsetY, window.innerHeight - rect.height - 6));
+        launcher.style.left = `${x}px`;
+        launcher.style.top = `${y}px`;
+        launcher.style.right = 'auto';
+        launcher.style.bottom = 'auto';
+        moveEvent.preventDefault();
+      };
+      const finish = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', finish);
+        window.removeEventListener('pointercancel', finish);
+        launcher.classList.remove('is-dragging');
+        if (!moved) return;
+        const finalRect = launcher.getBoundingClientRect();
+        getGlobalSettings().launcherPosition = {
+          x: Math.round(finalRect.left),
+          y: Math.round(finalRect.top),
+        };
+        saveGlobalSettings();
+        launcherDraggedRecently = true;
+        window.setTimeout(() => {
+          launcherDraggedRecently = false;
+        }, 120);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', finish);
+      window.addEventListener('pointercancel', finish);
+    });
+  }
+
   function bindPhoneDragging(root) {
     const phone = root.querySelector('.tp-phone');
     const handle = root.querySelector('.tp-status-bar');
@@ -2081,17 +2301,29 @@
 
   function installSillyTavernNavEntry(root) {
     if (document.getElementById(NAV_ENTRY_ID)) return true;
-    const host = document.querySelector('#leftSendForm');
+    const host =
+      document.querySelector('#extensionsMenu') ||
+      document.querySelector('#options .options-content') ||
+      document.querySelector('#options .list-group') ||
+      document.querySelector('#options');
     if (!host) return false;
-    const button = document.createElement('button');
-    button.id = NAV_ENTRY_ID;
-    button.type = 'button';
-    button.className = 'tp-st-nav-entry interactable';
-    button.title = '打开酒馆小手机';
-    button.setAttribute('aria-label', '打开酒馆小手机');
-    button.innerHTML = pocketIconMarkup('tp-st-nav-entry__icon');
-    button.addEventListener('click', () => openPhone(root));
-    host.append(button);
+    const entry = document.createElement('div');
+    entry.id = NAV_ENTRY_ID;
+    entry.className = 'tp-st-menu-entry list-group-item flex-container flexGap5 interactable';
+    entry.title = '打开酒馆小手机';
+    entry.setAttribute('aria-label', '打开酒馆小手机');
+    entry.setAttribute('role', 'button');
+    entry.tabIndex = 0;
+    entry.innerHTML = `${pocketIconMarkup('tp-st-menu-entry__icon')}<span>打开酒馆小手机</span>`;
+    const activate = () => openPhone(root);
+    entry.addEventListener('click', activate);
+    entry.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        activate();
+      }
+    });
+    host.append(entry);
     return true;
   }
 
@@ -2268,7 +2500,7 @@
         '保存表情包',
       );
     } else if (type === 'preset') {
-      const preset = getGlobalSettings().presets.find((item) => item.id === id);
+      const preset = activePresetRules().find((item) => item.id === id);
       body.innerHTML = modalShell(
         preset ? '编辑预设规则' : '新增预设规则',
         '每条规则都有独立配置窗口',
@@ -2279,6 +2511,27 @@
           )}</textarea></label>
         `,
         'save-preset',
+      );
+    } else if (type === 'preset-set') {
+      body.innerHTML = modalShell(
+        '新建一套预设',
+        '新预设会单独保存，之后可以从下拉框切换',
+        `${modalInput('预设名称', 'tp-modal-preset-set-name', '', '例如：安静日常、群像活跃')}`,
+        'save-preset-set',
+        '创建',
+      );
+    } else if (type === 'image-rule') {
+      const entry = getGlobalSettings().imageWorldBook.entries.find((item) => item.id === id);
+      body.innerHTML = modalShell(
+        entry ? '编辑生图规则' : '新增生图规则',
+        '每条规则会独立发送给手机主 AI',
+        `
+          ${modalInput('规则名称', 'tp-modal-image-rule-name', entry?.name || '')}
+          <label class="tp-field"><span>规则内容</span><textarea id="tp-modal-image-rule-content">${escapeHtml(
+            entry?.content || '',
+          )}</textarea></label>
+        `,
+        'save-image-rule',
       );
     } else if (type === 'regex') {
       const rule = getGlobalSettings().regexRules.find((item) => item.id === id);
@@ -2343,65 +2596,226 @@
     showToast(root, '个人资料已保存');
   }
 
-  async function importCurrentCharacter(root) {
-    const card = currentCharacterCard(true);
-    if (!card.available) {
-      showToast(root, '当前没有可读取的角色卡，请先在 SillyTavern 中打开一个角色聊天', 'error');
-      return;
-    }
+  function normalizedCastName(value) {
+    return String(value || '')
+      .replace(/[【】[\]〈〉《》「」『』“”"']/g, '')
+      .replace(/^(角色|人物|NPC|姓名|名称)[：:\s-]*/i, '')
+      .replace(/[（(].*?[）)]/g, '')
+      .replace(/(?:角色|人物|设定|档案|资料|条目)$/g, '')
+      .trim()
+      .slice(0, 24);
+  }
 
-    const state = getChatState();
+  function isPlausibleCharacterName(name, cardTitle = '') {
+    const value = normalizedCastName(name);
+    if (!value || value.length > 20 || value === normalizedCastName(cardTitle)) return false;
+    if (/^\d+$/.test(value)) return false;
+    const generic =
+      /^(世界观|背景|剧情|规则|系统|用户|玩家|地点|场景|城镇|村庄|农场|学校|学院|公寓|家族|组织|物品|技能|时间线|说明|前言|后记|关键词|星露谷物语)$/i;
+    return !generic.test(value);
+  }
+
+  function localCastFromCard(card) {
+    const peopleCue =
+      /(年龄|性格|外貌|身份|职业|生日|身高|发色|瞳色|喜欢|讨厌|住在|人物|角色|村民|男|女|他|她|she|he|personality|appearance|occupation)/i;
+    const seen = new Set();
+    return (card.worldBookEntries || [])
+      .map((entry) => {
+        const possibleNames = [entry.name, ...(entry.keys || [])]
+          .map(normalizedCastName)
+          .filter((name) => isPlausibleCharacterName(name, card.name));
+        const name = possibleNames[0] || '';
+        const content = String(entry.content || '').replace(/\s+/g, ' ').trim();
+        if (!name || !peopleCue.test(content) || seen.has(name.toLowerCase())) return null;
+        seen.add(name.toLowerCase());
+        return {
+          name,
+          signature: content.split(/[。！？!?]/)[0].slice(0, 60),
+          description: content.slice(0, 2400),
+        };
+      })
+      .filter(Boolean)
+      .slice(0, 40);
+  }
+
+  function cardLooksLikeWorld(card, localCast = localCastFromCard(card)) {
+    if (localCast.length >= 2) return true;
+    if ((card.worldBookEntries || []).length >= 8) return true;
+    return /(世界|物语|群像|小镇|村庄|学院|公寓|家族|合集|世界书|模拟器|RPG|游戏|城市|庄园|社区)/i.test(
+      card.name,
+    );
+  }
+
+  function normalizeCardAnalysis(value, card) {
+    const characters = (Array.isArray(value?.characters) ? value.characters : [])
+      .map((item) => ({
+        name: normalizedCastName(item?.name),
+        signature: String(item?.signature || item?.description || '')
+          .replace(/\s+/g, ' ')
+          .split(/[。！？!?]/)[0]
+          .trim()
+          .slice(0, 60),
+        description: String(item?.description || '').trim().slice(0, 2400),
+      }))
+      .filter((item) => isPlausibleCharacterName(item.name, card.name));
+    const unique = [...new Map(characters.map((item) => [item.name.toLowerCase(), item])).values()];
+    return {
+      cardType: value?.cardType === 'world' || unique.length > 1 ? 'world' : 'single',
+      groupName: String(value?.groupName || card.name).trim().slice(0, 80) || card.name,
+      characters: unique.slice(0, 40),
+    };
+  }
+
+  async function analyzeCardCast(card) {
+    const localCast = localCastFromCard(card);
+    const localWorld = cardLooksLikeWorld(card, localCast);
+    const fallback = {
+      cardType: localWorld ? 'world' : 'single',
+      groupName: card.name,
+      characters: localWorld
+        ? localCast
+        : [{ name: card.name, signature: '', description: card.description || card.personality || '' }],
+    };
+    if (!getGlobalSettings().phoneApi.enabled) return fallback;
+    try {
+      const raw = await requestPhoneAi('card-cast', {
+        cardForAnalysis: {
+          ...card,
+          worldBookEntries: (card.worldBookEntries || []).slice(0, 120),
+        },
+      });
+      const analyzed = normalizeCardAnalysis(parseJsonLoose(raw), card);
+      if (localWorld && !analyzed.characters.length) return fallback;
+      if (localWorld) analyzed.cardType = 'world';
+      return analyzed;
+    } catch (error) {
+      console.warn(`[${MODULE_ID}] 卡面人物识别失败，已改用本地规则。`, error);
+      return fallback;
+    }
+  }
+
+  function addImportedContact(state, card, person) {
+    const sourceCharacterId =
+      person.name === card.name ? card.sourceId : `${card.sourceId || card.name}:${person.name}`;
     const existing = state.contacts.find(
       (contact) =>
-        (card.sourceId && contact.sourceCharacterId === card.sourceId) ||
-        contact.name.trim().toLowerCase() === card.name.trim().toLowerCase(),
+        (sourceCharacterId && contact.sourceCharacterId === sourceCharacterId) ||
+        contact.name.trim().toLowerCase() === person.name.trim().toLowerCase(),
     );
-    if (existing) {
-      ui.view = 'communication';
-      ui.commTab = 'contacts';
-      ui.contactProfileId = existing.id;
-      render(root);
-      showToast(root, `“${existing.name}”已经在通讯录中`);
-      return;
-    }
-
+    if (existing) return { contact: existing, created: false };
     const id = makeId('contact');
-    const signatureSource = card.personality || card.description || card.scenario || '';
+    const signatureSource =
+      person.signature || person.description || card.personality || card.description || card.scenario || '';
     const signature = String(signatureSource)
       .replace(/\s+/g, ' ')
       .split(/[。！？!?]/)[0]
       .trim()
       .slice(0, 60);
-    state.contacts.push({
+    const contact = {
       id,
-      name: card.name,
-      initial: card.name.slice(0, 1),
-      color: ['#536fa8', '#6d557f', '#517b70', '#98636a'][state.contacts.length % 4],
+      name: person.name,
+      initial: person.name.slice(0, 1),
+      color: ['#78b7ac', '#b59bc7', '#94aeda', '#d39aa6'][state.contacts.length % 4],
       signature,
-      publicId: `ID-${String(Date.now()).slice(-6)}`,
+      publicId: `ID-${String(Date.now() + state.contacts.length).slice(-6)}`,
       remark: '',
       avatar: '',
       background: '',
       backgroundStyle: ['aurora', 'ocean', 'dusk', 'forest'][state.contacts.length % 4],
       needsIdentityArt: true,
-      sourceCharacterId: card.sourceId,
-      characterCard: card,
-    });
+      sourceCharacterId,
+      characterCard: {
+        ...card,
+        focusCharacter: person.name,
+        focusDescription: person.description || '',
+      },
+    };
+    state.contacts.push(contact);
     state.threads[id] = { messages: [] };
-    saveChatState();
-    ui.view = 'communication';
-    ui.commTab = 'contacts';
-    ui.contactProfileId = id;
-    render(root);
-    showToast(root, `已读取角色卡并加入通讯录：“${card.name}”`);
+    return { contact, created: true };
+  }
 
-    const settings = getGlobalSettings();
-    if (
-      settings.phoneApi.enabled &&
-      settings.imageGeneration.enabled &&
-      settings.imageGeneration.autoContactArt
-    ) {
-      await runCoordinator(root, 'contact-art', { contactId: id, artKind: 'avatar' });
+  async function importCurrentCharacter(root) {
+    const card = currentCharacterCard(true);
+    if (!card.available) {
+      showToast(root, '当前没有可读取的卡面，请先在 SillyTavern 中打开一个聊天', 'error');
+      return;
+    }
+    if (cardImportBusy) return;
+    cardImportBusy = true;
+    render(root);
+    showToast(root, '正在判断这是单人卡还是多人／世界卡…');
+    try {
+      const analysis = await analyzeCardCast(card);
+      const state = getChatState();
+      const imported = analysis.characters.map((person) => addImportedContact(state, card, person));
+      const contacts = imported.map((item) => item.contact);
+      const createdContacts = imported.filter((item) => item.created);
+      let group = null;
+      if (analysis.cardType === 'world') {
+        group =
+          state.groups.find(
+            (item) =>
+              item.sourceCharacterId === card.sourceId ||
+              item.name.trim().toLowerCase() === analysis.groupName.trim().toLowerCase(),
+          ) || null;
+        if (!group) {
+          const id = makeId('group');
+          group = {
+            id,
+            name: analysis.groupName || card.name,
+            initial: (analysis.groupName || card.name).slice(0, 1),
+            color: '#9eb7c9',
+            type: 'system',
+            memberIds: contacts.map((contact) => contact.id),
+            signature: contacts.length ? `${contacts.length} 位已识别角色` : '尚未识别到可加入的角色',
+            avatar: '',
+            sourceCharacterId: card.sourceId,
+            characterCard: card,
+          };
+          state.groups.push(group);
+          state.threads[id] = { messages: [] };
+        } else {
+          group.memberIds = [...new Set([...(group.memberIds || []), ...contacts.map((contact) => contact.id)])];
+          group.signature = group.memberIds.length
+            ? `${group.memberIds.length} 位已识别角色`
+            : '尚未识别到可加入的角色';
+        }
+      }
+      saveChatState();
+      ui.view = 'communication';
+      ui.commTab = 'contacts';
+      ui.contactProfileId = analysis.cardType === 'single' ? contacts[0]?.id || null : null;
+      render(root);
+      if (analysis.cardType === 'world') {
+        showToast(
+          root,
+          contacts.length
+            ? `已识别 ${contacts.length} 位角色，并建立群聊“${group?.name || card.name}”`
+            : `已把“${card.name}”建立为群聊；暂未从卡面中识别到具体人物`,
+        );
+      } else if (contacts[0]) {
+        showToast(
+          root,
+          createdContacts.length ? `已加入联系人：“${contacts[0].name}”` : `“${contacts[0].name}”已经在通讯录中`,
+        );
+      }
+      const settings = getGlobalSettings();
+      if (
+        analysis.cardType === 'single' &&
+        createdContacts[0] &&
+        settings.phoneApi.enabled &&
+        settings.imageGeneration.enabled &&
+        settings.imageGeneration.autoContactArt
+      ) {
+        await runCoordinator(root, 'contact-art', {
+          contactId: createdContacts[0].contact.id,
+          artKind: 'avatar',
+        });
+      }
+    } finally {
+      cardImportBusy = false;
+      render(root);
     }
   }
 
@@ -2525,13 +2939,52 @@
       return;
     }
     const settings = getGlobalSettings();
-    const existing = settings.presets.find((item) => item.id === ui.modal?.id);
+    const rules = activePresetRules(settings);
+    const existing = rules.find((item) => item.id === ui.modal?.id);
     if (existing) {
       existing.name = name;
       existing.content = content;
     } else {
-      settings.presets.push({ id: makeId('preset'), name, content, enabled: true });
+      rules.push({ id: makeId('preset'), name, content, enabled: true });
     }
+    settings.presets = rules;
+    saveGlobalSettings();
+    closeModal(root);
+    render(root);
+  }
+
+  function savePresetSetFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-preset-set-name');
+    if (!name) {
+      showToast(root, '请先填写预设名称', 'error');
+      return;
+    }
+    const settings = getGlobalSettings();
+    const id = makeId('preset-set');
+    settings.presetLibrary.push({
+      id,
+      name,
+      rules: clone(activePresetRules(settings)),
+    });
+    settings.activePresetId = id;
+    settings.presets = activePresetRules(settings);
+    saveGlobalSettings();
+    closeModal(root);
+    render(root);
+    showToast(root, `已新建预设“${name}”`);
+  }
+
+  function saveImageRuleFromModal(root) {
+    const name = readModalValue(root, 'tp-modal-image-rule-name');
+    const content = readModalValue(root, 'tp-modal-image-rule-content');
+    if (!name || !content) {
+      showToast(root, '规则名称和内容都不能为空', 'error');
+      return;
+    }
+    const entries = getGlobalSettings().imageWorldBook.entries;
+    const existing = entries.find((item) => item.id === ui.modal?.id);
+    if (existing) Object.assign(existing, { name, content });
+    else entries.push({ id: makeId('image-rule'), name, content, enabled: true });
     saveGlobalSettings();
     closeModal(root);
     render(root);
@@ -2767,7 +3220,25 @@
 
   function coordinatorSystemPrompt(purpose) {
     const settings = getGlobalSettings();
-    const rules = settings.presets
+    if (purpose === 'card-cast') {
+      return `你负责分析一张 SillyTavern 卡面，判断它是单人角色卡，还是包含多名角色的世界卡／群像卡。
+
+只输出一个 JSON 对象：
+{
+  "cardType": "single或world",
+  "groupName": "多人卡建议使用的群聊名称",
+  "characters": [
+    {"name":"角色真实姓名","signature":"适合作为社交签名的一句简短概括","description":"只属于该角色的人设摘要"}
+  ]
+}
+
+必须遵守：
+1. 作品名、游戏名、世界名、地点名和卡面标题不能冒充人物姓名。例如《星露谷物语》是群聊/世界名称，不是联系人。
+2. 从 description、personality、scenario、开场白和 worldBookEntries 中尽量识别有明确姓名的人物。
+3. 单人卡返回 single 和一名角色；多人／世界卡返回 world，可返回零名或多名角色。
+4. 不确定某条目是否是人物时不要强行加入。不要输出解释、Markdown 或 JSON 之外的文字。`;
+    }
+    const rules = activePresetRules(settings)
       .filter((preset) => preset.enabled)
       .map((preset, index) => `${index + 1}. ${preset.name}：${preset.content}`)
       .join('\n');
@@ -4004,15 +4475,18 @@ ${imageBook}
   }
 
   function exportPresets(root) {
+    const settings = getGlobalSettings();
+    const activeSet = activePresetSet(settings);
     downloadJson(
       {
         format: 'tavern-pocket-presets',
-        version: 1,
-        presets: getGlobalSettings().presets,
+        version: 2,
+        name: activeSet?.name || '默认预设',
+        presets: activePresetRules(settings),
       },
-      '酒馆小手机-角色行动预设.json',
+      `酒馆小手机-${activeSet?.name || '角色行动预设'}.json`,
     );
-    showToast(root, '预设已导出');
+    showToast(root, `已导出“${activeSet?.name || '默认预设'}”`);
   }
 
   async function handleFileInput(target, root) {
@@ -4083,10 +4557,20 @@ ${imageBook}
       }
       if (target.hasAttribute('data-tp-import-presets')) {
         const text = await files[0].text();
-        getGlobalSettings().presets = validatePresetFile(JSON.parse(text));
+        const value = JSON.parse(text);
+        const settings = getGlobalSettings();
+        const id = makeId('preset-set');
+        const fallbackName = files[0].name.replace(/\.json$/i, '') || '导入的预设';
+        settings.presetLibrary.push({
+          id,
+          name: String(value?.name || fallbackName).slice(0, 80),
+          rules: validatePresetFile(value),
+        });
+        settings.activePresetId = id;
+        settings.presets = activePresetRules(settings);
         saveGlobalSettings();
         render(root);
-        showToast(root, '角色行动预设载入成功');
+        showToast(root, `预设“${String(value?.name || fallbackName).slice(0, 80)}”已保存并启用`);
       }
     } catch (error) {
       showToast(root, error.message, 'error');
@@ -4338,9 +4822,29 @@ ${imageBook}
     }
 
     if (target.dataset.tpAction === 'toggle-preset') {
-      const preset = getGlobalSettings().presets.find((item) => item.id === target.dataset.tpPresetId);
+      const preset = activePresetRules().find((item) => item.id === target.dataset.tpPresetId);
       if (preset) preset.enabled = target.checked;
       saveGlobalSettings();
+      return;
+    }
+
+    if (target.dataset.tpAction === 'toggle-image-rule') {
+      const entry = getGlobalSettings().imageWorldBook.entries.find(
+        (item) => item.id === target.dataset.tpImageRuleId,
+      );
+      if (entry) entry.enabled = target.checked;
+      saveGlobalSettings();
+      return;
+    }
+
+    if (target.dataset.tpAction === 'select-preset-set') {
+      const settings = getGlobalSettings();
+      if (settings.presetLibrary.some((item) => item.id === target.value)) {
+        settings.activePresetId = target.value;
+        settings.presets = activePresetRules(settings);
+        saveGlobalSettings();
+        render(root);
+      }
     }
   }
 
@@ -4349,7 +4853,10 @@ ${imageBook}
     if (!(button instanceof HTMLElement) || !root.contains(button)) return;
     const action = button.dataset.tpAction;
 
-    if (action === 'open') return openPhone(root);
+    if (action === 'open') {
+      if (launcherDraggedRecently) return;
+      return openPhone(root);
+    }
     if (action === 'close') return closePhone(root);
     if (action === 'import-current-character') return importCurrentCharacter(root);
     if (action === 'home') {
@@ -4506,9 +5013,38 @@ ${imageBook}
     if (action === 'edit-preset') return openModal(root, 'preset', button.dataset.tpPresetId);
     if (action === 'add-preset') return openModal(root, 'preset');
     if (action === 'save-preset') return savePresetFromModal(root);
+    if (action === 'add-preset-set') return openModal(root, 'preset-set');
+    if (action === 'save-preset-set') return savePresetSetFromModal(root);
+    if (action === 'delete-preset-set') {
+      const settings = getGlobalSettings();
+      if (settings.presetLibrary.length <= 1) {
+        return showToast(root, '至少需要保留一套预设', 'error');
+      }
+      const current = activePresetSet(settings);
+      settings.presetLibrary = settings.presetLibrary.filter((item) => item.id !== current?.id);
+      settings.activePresetId = settings.presetLibrary[0].id;
+      settings.presets = activePresetRules(settings);
+      saveGlobalSettings();
+      render(root);
+      return showToast(root, `已删除预设“${current?.name || ''}”`);
+    }
     if (action === 'delete-preset') {
-      getGlobalSettings().presets = getGlobalSettings().presets.filter(
-        (preset) => preset.id !== button.dataset.tpPresetId,
+      const settings = getGlobalSettings();
+      const current = activePresetSet(settings);
+      if (current) current.rules = current.rules.filter((preset) => preset.id !== button.dataset.tpPresetId);
+      settings.presets = activePresetRules(settings);
+      saveGlobalSettings();
+      return render(root);
+    }
+    if (action === 'edit-image-rule') {
+      return openModal(root, 'image-rule', button.dataset.tpImageRuleId);
+    }
+    if (action === 'add-image-rule') return openModal(root, 'image-rule');
+    if (action === 'save-image-rule') return saveImageRuleFromModal(root);
+    if (action === 'delete-image-rule') {
+      const settings = getGlobalSettings();
+      settings.imageWorldBook.entries = settings.imageWorldBook.entries.filter(
+        (entry) => entry.id !== button.dataset.tpImageRuleId,
       );
       saveGlobalSettings();
       return render(root);
@@ -4523,7 +5059,6 @@ ${imageBook}
       saveGlobalSettings();
       return render(root);
     }
-    if (action === 'save-image-book') return saveImageWorldBook(root);
     if (action === 'export-image-book') return exportImageWorldBook(root);
     if (action === 'export-presets') return exportPresets(root);
     if (action === 'clear-wallpaper') {
@@ -4560,16 +5095,14 @@ ${imageBook}
     updateClock(root);
     bindRuntimeEvents(root);
     bindPhoneDragging(root);
-    if (!installSillyTavernNavEntry(root)) {
-      navObserver = new MutationObserver(() => {
-        if (installSillyTavernNavEntry(root)) {
-          navObserver?.disconnect();
-          navObserver = null;
-        }
-      });
-      navObserver.observe(document.body, { childList: true, subtree: true });
-    }
-    resizeHandler = () => applySavedWindowPosition(root);
+    bindLauncherDragging(root);
+    installSillyTavernNavEntry(root);
+    navObserver = new MutationObserver(() => installSillyTavernNavEntry(root));
+    navObserver.observe(document.body, { childList: true, subtree: true });
+    resizeHandler = () => {
+      applySavedWindowPosition(root);
+      applySavedLauncherPosition(root);
+    };
     window.addEventListener('resize', resizeHandler);
 
     root.addEventListener('click', (event) => handleClick(event, root));
