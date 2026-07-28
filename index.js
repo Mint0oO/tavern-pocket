@@ -4,8 +4,9 @@
   const MODULE_ID = 'tavern_pocket';
   const CHAT_STATE_KEY = 'tavern_pocket_state';
   const ROOT_ID = 'tavern-pocket-root';
+  const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.4.1';
+  const VERSION = '0.5.0';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
 
   const clone = (value) => {
@@ -137,11 +138,16 @@
   };
 
   const DEFAULT_GLOBAL_SETTINGS = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     theme: 'midnight',
     accent: 'blue',
     visualStyle: 'classic',
     wallpaper: '',
+    launcherVisible: true,
+    windowPosition: {
+      x: null,
+      y: null,
+    },
     profile: {
       name: '旅行者',
       id: 'TP-10001',
@@ -158,6 +164,7 @@
       models: [],
       temperature: 0.8,
       maxTokens: 4096,
+      timeoutSeconds: 45,
       autoObserve: true,
       connected: false,
     },
@@ -170,6 +177,9 @@
       transport: 'builtin',
       url: '',
       model: 'gpt-image-2',
+      models: [],
+      timeoutSeconds: 20,
+      connected: false,
       size: '1024x1024',
       negativePrompt: '',
       comfyWorkflow: '',
@@ -182,7 +192,7 @@
   };
 
   const DEFAULT_CHAT_STATE = {
-    schemaVersion: 4,
+    schemaVersion: 5,
     summaries: [
       {
         id: 'summary-1',
@@ -192,149 +202,13 @@
         source: 'manual',
       },
     ],
-    contacts: [
-      {
-        id: 'shen-yan',
-        name: '沈砚',
-        initial: '砚',
-        color: '#405f9f',
-        signature: '慢一点也没关系，我会等。',
-        publicId: 'SY-0721',
-        remark: '',
-        avatar: '',
-        background: '',
-        backgroundStyle: 'aurora',
-        needsIdentityArt: false,
-      },
-      {
-        id: 'lin-zhou',
-        name: '林舟',
-        initial: '舟',
-        color: '#3f7f6d',
-        signature: '风把答案带到很远的地方。',
-        publicId: 'LZ-0518',
-        remark: '',
-        avatar: '',
-        background: '',
-        backgroundStyle: 'ocean',
-        needsIdentityArt: false,
-      },
-      {
-        id: 'xu-cheng',
-        name: '许澄',
-        initial: '澄',
-        color: '#9a646b',
-        signature: '今天也想留下一张照片。',
-        publicId: 'XC-1109',
-        remark: '',
-        avatar: '',
-        background: '',
-        backgroundStyle: 'dusk',
-        needsIdentityArt: false,
-      },
-    ],
-    groups: [
-      {
-        id: 'group-weekend',
-        name: '周末计划',
-        initial: '周',
-        color: '#5b6fab',
-        type: 'user',
-        memberIds: ['shen-yan', 'lin-zhou'],
-        signature: '一起决定周末去哪里。',
-        avatar: '',
-      },
-      {
-        id: 'group-observer',
-        name: '城南茶会',
-        initial: '茶',
-        color: '#7a6258',
-        type: 'observer',
-        memberIds: ['lin-zhou', 'xu-cheng'],
-        signature: '旁观模式 · 群成员不知道你能看见',
-        avatar: '',
-      },
-    ],
-    threads: {
-      'shen-yan': {
-        messages: [
-          {
-            id: 'seed-shen-1',
-            author: 'contact',
-            text: '到家后告诉我。',
-            time: '22:48',
-            status: 'sent',
-          },
-        ],
-      },
-      'lin-zhou': {
-        messages: [
-          {
-            id: 'seed-lin-1',
-            author: 'contact',
-            text: '下次把那家店的地址发给我。',
-            time: '昨天',
-            status: 'sent',
-          },
-        ],
-      },
-      'xu-cheng': {
-        messages: [
-          {
-            id: 'seed-xu-1',
-            author: 'contact',
-            text: '[图片]',
-            time: '周六',
-            status: 'sent',
-          },
-        ],
-      },
-      'group-weekend': {
-        messages: [
-          {
-            id: 'seed-group-1',
-            author: 'contact',
-            authorId: 'lin-zhou',
-            text: '周六下午有人有空吗？',
-            time: '今天',
-            status: 'sent',
-          },
-        ],
-      },
-      'group-observer': {
-        messages: [
-          {
-            id: 'seed-observer-1',
-            author: 'contact',
-            authorId: 'xu-cheng',
-            text: '那件事暂时别告诉她。',
-            time: '今天',
-            status: 'sent',
-          },
-        ],
-      },
-    },
+    contacts: [],
+    groups: [],
+    threads: {},
     drafts: {},
     commentDrafts: {},
     pendingLikes: [],
-    feed: [
-      {
-        id: 'feed-seed-1',
-        authorId: 'lin-zhou',
-        text: '傍晚的风很好，适合沿河一直走。',
-        time: '今天 18:42',
-        images: [
-          {
-            url: '',
-            prompt: '傍晚河岸的随手照片，橘粉色天空倒映在水面上，微风吹动岸边芦苇',
-            status: 'placeholder',
-          },
-        ],
-        likes: ['沈砚'],
-        comments: [{ id: 'comment-seed-1', authorId: 'shen-yan', text: '拍得不错。' }],
-        status: 'sent',
-      },
-    ],
+    feed: [],
     gallery: [],
     stickers: [],
     pendingEvents: [],
@@ -350,9 +224,16 @@
   let previewChatState = clone(DEFAULT_CHAT_STATE);
   let clockTimer = null;
   let toastTimer = null;
+  let apiStatusTimer = null;
+  let navObserver = null;
+  let resizeHandler = null;
   let coordinatorBusy = false;
   let queuedStoryPayload = null;
   const runtimeListeners = [];
+  const apiRuntime = {
+    phone: { phase: 'idle', message: '', startedAt: 0 },
+    image: { phase: 'idle', message: '', startedAt: 0 },
+  };
 
   const ui = {
     view: 'home',
@@ -459,13 +340,33 @@
     }
     settings.profile.signature ||= '正在故事里旅行。';
     settings.phoneApi.maxTokens = Math.min(30000, Math.max(256, Number(settings.phoneApi.maxTokens) || 4096));
+    settings.phoneApi.timeoutSeconds = Math.min(
+      180,
+      Math.max(10, Number(settings.phoneApi.timeoutSeconds) || 45),
+    );
+    settings.phoneApi.models ||= [];
+    settings.imageApi.models ||= [];
+    settings.imageApi.timeoutSeconds = Math.min(
+      180,
+      Math.max(10, Number(settings.imageApi.timeoutSeconds) || 20),
+    );
     settings.visualStyle ||= 'classic';
     settings.wallpaper ||= '';
-    settings.schemaVersion = 4;
+    if (typeof settings.launcherVisible !== 'boolean') settings.launcherVisible = true;
+    settings.windowPosition ||= { x: null, y: null };
+    settings.schemaVersion = 5;
     return settings;
   }
 
   function migrateChatState(state) {
+    if (Number(state.schemaVersion) < 5) {
+      const seedIds = new Set(['shen-yan', 'lin-zhou', 'xu-cheng']);
+      const seedGroupIds = new Set(['group-weekend', 'group-observer']);
+      state.contacts = (state.contacts || []).filter((contact) => !seedIds.has(contact.id));
+      state.groups = (state.groups || []).filter((group) => !seedGroupIds.has(group.id));
+      for (const id of [...seedIds, ...seedGroupIds]) delete state.threads?.[id];
+      state.feed = (state.feed || []).filter((item) => item.id !== 'feed-seed-1');
+    }
     if (!Array.isArray(state.summaries) || !state.summaries.length) {
       state.summaries = clone(DEFAULT_CHAT_STATE.summaries);
     }
@@ -483,6 +384,7 @@
       contact.avatar ||= '';
       contact.background ||= '';
       contact.backgroundStyle ||= 'aurora';
+      contact.characterCard ||= null;
       if (typeof contact.needsIdentityArt !== 'boolean') contact.needsIdentityArt = !contact.avatar;
     }
     state.groups ||= [];
@@ -490,7 +392,7 @@
     state.stickers ||= [];
     state.deferredForPhone ||= [];
     for (const item of state.gallery || []) item.source ||= 'ai';
-    state.schemaVersion = 4;
+    state.schemaVersion = 5;
     return state;
   }
 
@@ -578,6 +480,52 @@
     }).format(new Date());
   }
 
+  function apiStatusText(kind, connected = false) {
+    const runtime = apiRuntime[kind];
+    if (['loading', 'testing', 'connecting'].includes(runtime.phase)) {
+      const seconds = Math.max(0, Math.floor((Date.now() - runtime.startedAt) / 1000));
+      return `${runtime.message || '连接中…'} ${seconds} 秒`;
+    }
+    if (runtime.message) return runtime.message;
+    return connected ? '已连接' : '未连接';
+  }
+
+  function apiStatusMarkup(kind, connected = false) {
+    const runtime = apiRuntime[kind];
+    const phase =
+      runtime.phase === 'idle' && connected ? 'connected' : runtime.phase === 'idle' ? 'idle' : runtime.phase;
+    return `<span class="tp-api-status is-${escapeAttribute(phase)}" data-tp-api-status="${escapeAttribute(
+      kind,
+    )}"><i aria-hidden="true"></i><b>${escapeHtml(apiStatusText(kind, connected))}</b></span>`;
+  }
+
+  function refreshApiStatus(root) {
+    for (const [kind, runtime] of Object.entries(apiRuntime)) {
+      const element = root?.querySelector(`[data-tp-api-status="${kind}"] b`);
+      if (!element) continue;
+      const connected =
+        kind === 'phone'
+          ? Boolean(getGlobalSettings().phoneApi.connected)
+          : Boolean(getGlobalSettings().imageApi.connected);
+      element.textContent = apiStatusText(kind, connected);
+      if (!['loading', 'testing', 'connecting'].includes(runtime.phase)) continue;
+    }
+  }
+
+  function setApiStatus(root, kind, phase, message = '') {
+    apiRuntime[kind] = {
+      phase,
+      message,
+      startedAt: ['loading', 'testing', 'connecting'].includes(phase) ? Date.now() : 0,
+    };
+    window.clearInterval(apiStatusTimer);
+    apiStatusTimer = null;
+    if (Object.values(apiRuntime).some((item) => ['loading', 'testing', 'connecting'].includes(item.phase))) {
+      apiStatusTimer = window.setInterval(() => refreshApiStatus(root), 1000);
+    }
+    render(root);
+  }
+
   function applyRegexRules(text) {
     let output = String(text ?? '');
     for (const rule of getGlobalSettings().regexRules) {
@@ -648,14 +596,18 @@
       null;
     if (!character) {
       return {
+        available: false,
+        sourceId: '',
         name: context?.name2 || '当前角色卡',
-        description: '本地预览模式：安装进 SillyTavern 后，这里会读取当前角色卡的名称与基础设定。',
+        description: '当前页面还没有读取到可导入的 SillyTavern 角色卡。',
         personality: '',
         scenario: '',
       };
     }
     const clip = (value, max = 12000) => String(value || '').trim().slice(0, max);
     const card = {
+      available: true,
+      sourceId: String(context?.characterId ?? character.avatar ?? character.name ?? ''),
       name: clip(character.name || context?.name2 || '当前角色卡', 120),
       description: clip(character.description),
       personality: clip(character.personality),
@@ -676,7 +628,11 @@
   }
 
   function characterCardSummary(card = currentCharacterCard()) {
-    const source = card.personality || card.description || card.scenario || '角色卡基础信息将在进入酒馆后显示。';
+    const source =
+      card.personality ||
+      card.description ||
+      card.scenario ||
+      (card.available ? '角色卡已读取，可以加入通讯录。' : '请先在 SillyTavern 中打开一张角色卡。');
     return String(source).replace(/\s+/g, ' ').trim().slice(0, 96);
   }
 
@@ -749,12 +705,25 @@
     return `<span aria-hidden="true">${icons[name] || '•'}</span>`;
   }
 
+  function pocketIconMarkup(className = '') {
+    return `
+      <svg class="tp-pocket-icon ${escapeAttribute(className)}" viewBox="0 0 48 48" aria-hidden="true">
+        <rect x="11.5" y="5.5" width="25" height="37" rx="8"></rect>
+        <path d="M17 18.5c0-3 2.5-5.5 5.5-5.5h3c3 0 5.5 2.5 5.5 5.5v2c0 3-2.5 5.5-5.5 5.5H23l-4.8 3 .9-4.2A5.47 5.47 0 0 1 17 20.5z"></path>
+        <circle cx="21.2" cy="19.5" r="1"></circle>
+        <circle cx="24" cy="19.5" r="1"></circle>
+        <circle cx="26.8" cy="19.5" r="1"></circle>
+        <path d="M21 37.5h6"></path>
+      </svg>
+    `;
+  }
+
   function createRootMarkup() {
     return `
       <div id="${ROOT_ID}" class="tp-root" data-tp-theme="midnight" data-tp-accent="blue">
         <button class="tp-launcher" type="button" data-tp-action="open" aria-label="打开酒馆小手机">
           <span class="tp-launcher__pulse" aria-hidden="true"></span>
-          <span class="tp-launcher__phone" aria-hidden="true">▯</span>
+          ${pocketIconMarkup('tp-launcher__phone')}
         </button>
 
         <button class="tp-backdrop" type="button" data-tp-action="close" aria-label="关闭酒馆小手机"></button>
@@ -818,11 +787,18 @@
             <strong>${escapeHtml(character.name)}</strong>
             <p>${escapeHtml(characterCardSummary(character))}</p>
           </div>
-          <small>${escapeHtml(
-            [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
-              .filter(Boolean)
-              .join(' · ') || '等待读取酒馆角色卡',
-          )}</small>
+          <div class="tp-character-card__footer">
+            <small>${escapeHtml(
+              character.available
+                ? [character.personality ? '含性格设定' : '', character.scenario ? '含场景设定' : '']
+                    .filter(Boolean)
+                    .join(' · ') || '已读取基础资料'
+                : '打开角色卡后即可读取',
+            )}</small>
+            <button type="button" data-tp-action="import-current-character" ${
+              character.available ? '' : 'disabled'
+            }>${character.available ? '一键加入通讯录' : '未读取到角色卡'}</button>
+          </div>
         </section>
 
         <div class="tp-app-grid">
@@ -898,7 +874,14 @@
     });
 
     if (!contacts.length && !groups.length) {
-      return `<div class="tp-empty"><span>⌕</span><strong>没有找到会话</strong><p>换一个名字或关键词试试。</p></div>`;
+      const isEmpty = !state.contacts.length && !state.groups.length;
+      return `<div class="tp-empty"><span>${isEmpty ? '＋' : '⌕'}</span><strong>${
+        isEmpty ? '通讯录还是空的' : '没有找到会话'
+      }</strong><p>${isEmpty ? '回到主页读取当前角色卡，或在“联系人”页手动新增。' : '换一个名字或关键词试试。'}</p>${
+        isEmpty
+          ? '<button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前角色卡</button>'
+          : ''
+      }</div>`;
     }
 
     return `
@@ -969,9 +952,18 @@
     const groups = state.groups.filter((group) =>
       !query ? true : `${group.name} ${group.signature}`.toLowerCase().includes(query),
     );
+    const emptyContacts =
+      !contacts.length && !query
+        ? `<div class="tp-empty tp-empty--compact"><span>＋</span><strong>还没有联系人</strong><p>可以读取当前角色卡，也可以点击右上角“＋”手动添加。</p><button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="import-current-character">读取当前角色卡</button></div>`
+        : '';
+    const emptyGroups =
+      !groups.length && !query
+        ? '<p class="tp-empty-line">还没有群聊，点击右上角“＋”可以创建。</p>'
+        : '';
     return `
       <div class="tp-section-label">联系人 · ${contacts.length}</div>
       <div class="tp-contact-list">
+        ${emptyContacts}
         ${contacts
           .map(
             (contact) => `
@@ -996,6 +988,7 @@
       </div>
       <div class="tp-section-label">群聊 · ${groups.length}</div>
       <div class="tp-contact-list">
+        ${emptyGroups}
         ${groups
           .map(
             (group) => `
@@ -1628,6 +1621,8 @@
     const phone = settings.phoneApi;
     const image = settings.imageApi;
     const imageGeneration = settings.imageGeneration;
+    const phoneBusy = ['loading', 'testing', 'connecting'].includes(apiRuntime.phone.phase);
+    const imageBusy = ['loading', 'testing', 'connecting'].includes(apiRuntime.image.phase);
     return `
       <div class="tp-setting-group">
         <div class="tp-setting-title"><span><strong>手机主 AI</strong><small>统筹全部角色消息、动态和生图判断</small></span>
@@ -1664,18 +1659,25 @@
           ${numberField('最大输出 Token', 'phoneApi.maxTokens', phone.maxTokens, 256, 30000)}
           ${numberField('温度', 'phoneApi.temperature', phone.temperature, 0, 2, 0.1)}
         </div>
+        ${numberField('请求超时（秒）', 'phoneApi.timeoutSeconds', phone.timeoutSeconds, 10, 180)}
         <label class="tp-check-row"><input type="checkbox" data-tp-global-path="phoneApi.autoObserve" ${
           phone.autoObserve ? 'checked' : ''
         } /><span><strong>正文结束后自动观察</strong><small>不会阻塞正文显示；失败时也不影响主聊天。</small></span></label>
         <div class="tp-connection-actions">
           ${
             phone.transport === 'custom'
-              ? '<button class="tp-secondary-button" type="button" data-tp-action="fetch-phone-models">获取模型</button>'
+              ? `<button class="tp-secondary-button" type="button" data-tp-action="fetch-phone-models" ${
+                  phoneBusy ? 'disabled' : ''
+                }>${apiRuntime.phone.phase === 'loading' ? '获取中…' : '获取模型'}</button>`
               : ''
           }
-          <button class="tp-primary-button" type="button" data-tp-action="connect-phone-api">连接</button>
-          <button class="tp-secondary-button" type="button" data-tp-action="test-phone-api">测试</button>
-          <span class="${phone.connected ? 'is-connected' : ''}">${phone.connected ? '已连接' : '未连接'}</span>
+          <button class="tp-primary-button" type="button" data-tp-action="connect-phone-api" ${
+            phoneBusy ? 'disabled' : ''
+          }>${apiRuntime.phone.phase === 'connecting' ? '连接中…' : '连接'}</button>
+          <button class="tp-secondary-button" type="button" data-tp-action="test-phone-api" ${
+            phoneBusy ? 'disabled' : ''
+          }>${apiRuntime.phone.phase === 'testing' ? '测试中…' : '测试'}</button>
+          ${apiStatusMarkup('phone', phone.connected)}
         </div>
       </div>
 
@@ -1699,12 +1701,21 @@
             <option value="nai" ${image.transport === 'nai' ? 'selected' : ''}>NovelAI（NAI）</option>
             <option value="comfyui" ${image.transport === 'comfyui' ? 'selected' : ''}>本地 ComfyUI</option>
             <option value="banana" ${image.transport === 'banana' ? 'selected' : ''}>Nano Banana / Gemini Image</option>
-            <option value="openai" ${
-              image.transport === 'openai' || image.transport === 'custom' ? 'selected' : ''
-            }>GPT Image / OpenAI Images</option>
+            <option value="openai" ${image.transport === 'openai' ? 'selected' : ''}>OpenAI 官方 Images</option>
+            <option value="custom" ${image.transport === 'custom' ? 'selected' : ''}>自定义 OpenAI 兼容接口（中转站）</option>
           </select>
         </label>
         ${imageProviderFields(image)}
+        ${
+          ['openai', 'custom'].includes(image.transport)
+            ? `<div class="tp-connection-actions">
+                <button class="tp-secondary-button" type="button" data-tp-action="fetch-image-models" ${
+                  imageBusy ? 'disabled' : ''
+                }>${apiRuntime.image.phase === 'loading' ? '获取中…' : '获取模型'}</button>
+                ${apiStatusMarkup('image', image.connected)}
+              </div>`
+            : ''
+        }
         <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoAfterStory" ${
           imageGeneration.autoAfterStory ? 'checked' : ''
         } /><span><strong>正文结束后自动判断生图</strong><small>没有完整标记时不会调用生图。</small></span></label>
@@ -1749,9 +1760,22 @@
       `;
     }
     return `
-      ${textField('OpenAI 兼容地址', 'imageApi.url', image.url, 'https://api.openai.com/v1')}
+      ${textField(
+        image.transport === 'custom' ? '中转站 API 地址' : 'OpenAI API 地址',
+        'imageApi.url',
+        image.url,
+        'https://api.openai.com/v1',
+      )}
       ${secretField('生图 API 密钥', 'image', '仅保存在当前浏览器页面')}
-      ${textField('生图模型', 'imageApi.model', image.model, 'gpt-image-2')}
+      <label class="tp-field tp-field--compact"><span>生成模型</span>
+        <input list="tp-image-model-list" data-tp-global-path="imageApi.model" value="${escapeAttribute(
+          image.model,
+        )}" placeholder="获取模型或手动填写" />
+        <datalist id="tp-image-model-list">${(image.models || [])
+          .map((model) => `<option value="${escapeAttribute(model)}"></option>`)
+          .join('')}</datalist>
+      </label>
+      ${numberField('请求超时（秒）', 'imageApi.timeoutSeconds', image.timeoutSeconds, 10, 180)}
       ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
     `;
   }
@@ -1785,6 +1809,10 @@
           <option value="soft" ${settings.visualStyle === 'soft' ? 'selected' : ''}>柔和卡片</option>
         </select>
       </label>
+      <label class="tp-check-row"><input type="checkbox" data-tp-global-path="launcherVisible" ${
+        settings.launcherVisible ? 'checked' : ''
+      } /><span><strong>显示桌面悬浮图标</strong><small>关闭后仍可从 SillyTavern 输入框左侧的固定入口打开。</small></span></label>
+      <button class="tp-secondary-button tp-compact-button" type="button" data-tp-action="reset-phone-position">重置电脑端窗口位置</button>
       <div class="tp-wallpaper-setting">
         <div class="tp-wallpaper-preview ${settings.wallpaper ? 'has-image' : ''}" ${
           settings.wallpaper
@@ -1937,6 +1965,7 @@
     root.dataset.tpTheme = settings.theme;
     root.dataset.tpAccent = settings.accent;
     root.dataset.tpVisualStyle = settings.visualStyle || 'classic';
+    root.classList.toggle('tp-root--launcher-hidden', !settings.launcherVisible);
     root.style.setProperty(
       '--tp-wallpaper-image',
       settings.wallpaper ? `url("${String(settings.wallpaper).replaceAll('"', '%22')}")` : 'none',
@@ -1960,6 +1989,8 @@
     }
 
     requestAnimationFrame(() => {
+      applySavedWindowPosition(root);
+      refreshApiStatus(root);
       const messages = root.querySelector('[data-tp-thread-messages]');
       if (messages) messages.scrollTop = messages.scrollHeight;
     });
@@ -1968,6 +1999,100 @@
   function updateClock(root) {
     const clock = root.querySelector('[data-tp-clock]');
     if (clock) clock.textContent = nowTime();
+  }
+
+  function applySavedWindowPosition(root) {
+    const phone = root?.querySelector('.tp-phone');
+    if (!phone) return;
+    if (window.matchMedia('(max-width: 640px)').matches) {
+      phone.classList.remove('is-positioned');
+      phone.style.removeProperty('left');
+      phone.style.removeProperty('top');
+      phone.style.removeProperty('right');
+      phone.style.removeProperty('bottom');
+      return;
+    }
+    const position = getGlobalSettings().windowPosition || {};
+    if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
+      phone.classList.remove('is-positioned');
+      phone.style.removeProperty('left');
+      phone.style.removeProperty('top');
+      phone.style.removeProperty('right');
+      phone.style.removeProperty('bottom');
+      return;
+    }
+    const rect = phone.getBoundingClientRect();
+    const x = Math.max(0, Math.min(position.x, window.innerWidth - Math.max(260, rect.width)));
+    const y = Math.max(0, Math.min(position.y, window.innerHeight - Math.max(360, rect.height)));
+    phone.classList.add('is-positioned');
+    phone.style.left = `${x}px`;
+    phone.style.top = `${y}px`;
+    phone.style.right = 'auto';
+    phone.style.bottom = 'auto';
+  }
+
+  function resetPhonePosition(root) {
+    getGlobalSettings().windowPosition = { x: null, y: null };
+    saveGlobalSettings();
+    applySavedWindowPosition(root);
+    showToast(root, '电脑端窗口位置已恢复默认');
+  }
+
+  function bindPhoneDragging(root) {
+    const phone = root.querySelector('.tp-phone');
+    const handle = root.querySelector('.tp-status-bar');
+    if (!phone || !handle) return;
+
+    handle.addEventListener('pointerdown', (event) => {
+      if (window.matchMedia('(max-width: 640px)').matches) return;
+      if (event.button !== 0 || event.target.closest('button, input, select, textarea, a')) return;
+      const rect = phone.getBoundingClientRect();
+      const offsetX = event.clientX - rect.left;
+      const offsetY = event.clientY - rect.top;
+      phone.classList.add('is-positioned', 'is-dragging');
+      handle.setPointerCapture?.(event.pointerId);
+      event.preventDefault();
+
+      const move = (moveEvent) => {
+        const x = Math.max(0, Math.min(moveEvent.clientX - offsetX, window.innerWidth - rect.width));
+        const y = Math.max(0, Math.min(moveEvent.clientY - offsetY, window.innerHeight - rect.height));
+        phone.style.left = `${x}px`;
+        phone.style.top = `${y}px`;
+        phone.style.right = 'auto';
+        phone.style.bottom = 'auto';
+      };
+      const finish = () => {
+        handle.removeEventListener('pointermove', move);
+        handle.removeEventListener('pointerup', finish);
+        handle.removeEventListener('pointercancel', finish);
+        phone.classList.remove('is-dragging');
+        const finalRect = phone.getBoundingClientRect();
+        getGlobalSettings().windowPosition = {
+          x: Math.round(finalRect.left),
+          y: Math.round(finalRect.top),
+        };
+        saveGlobalSettings();
+      };
+      handle.addEventListener('pointermove', move);
+      handle.addEventListener('pointerup', finish);
+      handle.addEventListener('pointercancel', finish);
+    });
+  }
+
+  function installSillyTavernNavEntry(root) {
+    if (document.getElementById(NAV_ENTRY_ID)) return true;
+    const host = document.querySelector('#leftSendForm');
+    if (!host) return false;
+    const button = document.createElement('button');
+    button.id = NAV_ENTRY_ID;
+    button.type = 'button';
+    button.className = 'tp-st-nav-entry interactable';
+    button.title = '打开酒馆小手机';
+    button.setAttribute('aria-label', '打开酒馆小手机');
+    button.innerHTML = pocketIconMarkup('tp-st-nav-entry__icon');
+    button.addEventListener('click', () => openPhone(root));
+    host.append(button);
+    return true;
   }
 
   function openPhone(root) {
@@ -2218,6 +2343,68 @@
     showToast(root, '个人资料已保存');
   }
 
+  async function importCurrentCharacter(root) {
+    const card = currentCharacterCard(true);
+    if (!card.available) {
+      showToast(root, '当前没有可读取的角色卡，请先在 SillyTavern 中打开一个角色聊天', 'error');
+      return;
+    }
+
+    const state = getChatState();
+    const existing = state.contacts.find(
+      (contact) =>
+        (card.sourceId && contact.sourceCharacterId === card.sourceId) ||
+        contact.name.trim().toLowerCase() === card.name.trim().toLowerCase(),
+    );
+    if (existing) {
+      ui.view = 'communication';
+      ui.commTab = 'contacts';
+      ui.contactProfileId = existing.id;
+      render(root);
+      showToast(root, `“${existing.name}”已经在通讯录中`);
+      return;
+    }
+
+    const id = makeId('contact');
+    const signatureSource = card.personality || card.description || card.scenario || '';
+    const signature = String(signatureSource)
+      .replace(/\s+/g, ' ')
+      .split(/[。！？!?]/)[0]
+      .trim()
+      .slice(0, 60);
+    state.contacts.push({
+      id,
+      name: card.name,
+      initial: card.name.slice(0, 1),
+      color: ['#536fa8', '#6d557f', '#517b70', '#98636a'][state.contacts.length % 4],
+      signature,
+      publicId: `ID-${String(Date.now()).slice(-6)}`,
+      remark: '',
+      avatar: '',
+      background: '',
+      backgroundStyle: ['aurora', 'ocean', 'dusk', 'forest'][state.contacts.length % 4],
+      needsIdentityArt: true,
+      sourceCharacterId: card.sourceId,
+      characterCard: card,
+    });
+    state.threads[id] = { messages: [] };
+    saveChatState();
+    ui.view = 'communication';
+    ui.commTab = 'contacts';
+    ui.contactProfileId = id;
+    render(root);
+    showToast(root, `已读取角色卡并加入通讯录：“${card.name}”`);
+
+    const settings = getGlobalSettings();
+    if (
+      settings.phoneApi.enabled &&
+      settings.imageGeneration.enabled &&
+      settings.imageGeneration.autoContactArt
+    ) {
+      await runCoordinator(root, 'contact-art', { contactId: id, artKind: 'avatar' });
+    }
+  }
+
   function saveContactFromModal(root) {
     const name = readModalValue(root, 'tp-modal-contact-name');
     if (!name) {
@@ -2257,6 +2444,8 @@
         background: uploadedBackground,
         backgroundStyle,
         needsIdentityArt: !uploadedAvatar,
+        sourceCharacterId: '',
+        characterCard: null,
       });
       state.threads[id] = { messages: [] };
     }
@@ -2647,6 +2836,7 @@ ${imageBook}
         backgroundStyle: contact.backgroundStyle,
         hasAvatar: Boolean(contact.avatar),
         hasBackground: Boolean(contact.background),
+        characterCard: contact.characterCard || null,
       })),
       groups: state.groups,
       availableStickers: state.stickers.map((sticker) => ({
@@ -2667,6 +2857,40 @@ ${imageBook}
     const clean = String(baseUrl || '').trim().replace(/\/+$/, '');
     if (clean.endsWith(suffix)) return clean;
     return `${clean}${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
+  }
+
+  function timeoutMessage(label, timeoutMs) {
+    return `${label}在 ${Math.round(timeoutMs / 1000)} 秒内没有响应。请检查接口地址、网络、中转站状态或把超时时间调大。`;
+  }
+
+  async function fetchWithTimeout(url, options = {}, timeoutMs = 20000, label = '接口') {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } catch (error) {
+      if (error?.name === 'AbortError') throw new Error(timeoutMessage(label, timeoutMs));
+      if (error instanceof TypeError) {
+        throw new Error(`${label}无法访问。请检查 URL、HTTPS/CORS 设置或中转站是否允许浏览器请求。`);
+      }
+      throw error;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  async function promiseWithTimeout(promise, timeoutMs, label = '接口') {
+    let timer;
+    try {
+      return await Promise.race([
+        promise,
+        new Promise((_, reject) => {
+          timer = window.setTimeout(() => reject(new Error(timeoutMessage(label, timeoutMs))), timeoutMs);
+        }),
+      ]);
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 
   function extractResponseText(result) {
@@ -2700,20 +2924,30 @@ ${imageBook}
 
     if (!settings.enabled) throw new Error('请先在“关于 → 接口”中启用手机主 AI。');
 
+    const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 45)) * 1000;
+    const maxTokens =
+      purpose === 'test'
+        ? 256
+        : Math.min(30000, Math.max(256, Number(settings.maxTokens) || 4096));
+
     if (settings.transport === 'profile') {
       const service = getContext()?.ConnectionManagerRequestService;
       if (!service || !settings.profileId) throw new Error('请选择一个可用的酒馆连接预设。');
-      const result = await service.sendRequest(
-        settings.profileId,
-        messages,
-        Math.min(30000, Math.max(256, Number(settings.maxTokens) || 4096)),
-        {
-          stream: false,
-          extractData: true,
-          includePreset: true,
-          includeInstruct: true,
-        },
-        { temperature: Number(settings.temperature) || 0.8 },
+      const result = await promiseWithTimeout(
+        service.sendRequest(
+          settings.profileId,
+          messages,
+          maxTokens,
+          {
+            stream: false,
+            extractData: true,
+            includePreset: true,
+            includeInstruct: true,
+          },
+          { temperature: Number(settings.temperature) || 0.8 },
+        ),
+        timeoutMs,
+        '酒馆连接预设',
       );
       return extractResponseText(result);
     }
@@ -2723,20 +2957,25 @@ ${imageBook}
       throw new Error('自定义手机 API 的地址、模型和本次会话密钥都必须填写。');
     }
 
-    const response = await fetch(apiEndpoint(settings.url, '/chat/completions'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
+    const response = await fetchWithTimeout(
+      apiEndpoint(settings.url, '/chat/completions'),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: settings.model,
+          messages,
+          temperature: Number(settings.temperature) || 0.8,
+          max_tokens: maxTokens,
+          stream: false,
+        }),
       },
-      body: JSON.stringify({
-        model: settings.model,
-        messages,
-        temperature: Number(settings.temperature) || 0.8,
-        max_tokens: Math.min(30000, Math.max(256, Number(settings.maxTokens) || 4096)),
-        stream: false,
-      }),
-    });
+      timeoutMs,
+      '手机主 AI',
+    );
 
     if (!response.ok) {
       const detail = (await response.text()).slice(0, 500);
@@ -3193,10 +3432,11 @@ ${imageBook}
     if (!imageSettings.url || !imageSettings.model || !key) {
       throw new Error('当前生图接口的地址、模型和本次会话密钥都必须填写。');
     }
+    const timeoutMs = Math.min(180, Math.max(10, Number(imageSettings.timeoutSeconds) || 20)) * 1000;
 
     if (transport === 'banana') {
       const base = String(imageSettings.url).replace(/\/+$/, '');
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `${base}/models/${encodeURIComponent(imageSettings.model)}:generateContent?key=${encodeURIComponent(key)}`,
         {
           method: 'POST',
@@ -3206,6 +3446,8 @@ ${imageBook}
             generationConfig: { responseModalities: ['TEXT', 'IMAGE'] },
           }),
         },
+        timeoutMs,
+        'Gemini Image',
       );
       if (!response.ok) throw new Error(`Gemini Image 返回 ${response.status}`);
       const data = await response.json();
@@ -3215,48 +3457,58 @@ ${imageBook}
 
     if (transport === 'nai') {
       const [width, height] = parseImageSize(imageSettings.size, [832, 1216]);
-      const response = await fetch(apiEndpoint(imageSettings.url, '/ai/generate-image'), {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-        },
-        body: JSON.stringify({
-          input: prompt,
-          model: imageSettings.model,
-          action: 'generate',
-          parameters: {
-            width,
-            height,
-            steps: Number(imageSettings.naiSteps) || 28,
-            scale: 5,
-            sampler: imageSettings.naiSampler || 'k_euler',
-            n_samples: 1,
-            negative_prompt: imageSettings.negativePrompt || '',
-            qualityToggle: true,
+      const response = await fetchWithTimeout(
+        apiEndpoint(imageSettings.url, '/ai/generate-image'),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${key}`,
           },
-        }),
-      });
+          body: JSON.stringify({
+            input: prompt,
+            model: imageSettings.model,
+            action: 'generate',
+            parameters: {
+              width,
+              height,
+              steps: Number(imageSettings.naiSteps) || 28,
+              scale: 5,
+              sampler: imageSettings.naiSampler || 'k_euler',
+              n_samples: 1,
+              negative_prompt: imageSettings.negativePrompt || '',
+              qualityToggle: true,
+            },
+          }),
+        },
+        timeoutMs,
+        'NovelAI',
+      );
       if (!response.ok) throw new Error(`NovelAI 返回 ${response.status}`);
       const contentType = response.headers.get('content-type') || '';
       if (contentType.startsWith('image/')) return blobToDataUrl(await response.blob());
       return extractFirstImageFromZip(await response.arrayBuffer());
     }
 
-    const response = await fetch(apiEndpoint(imageSettings.url, '/images/generations'), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${key}`,
+    const response = await fetchWithTimeout(
+      apiEndpoint(imageSettings.url, '/images/generations'),
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: imageSettings.model,
+          prompt,
+          size: imageSettings.size || '1024x1024',
+          n: 1,
+          response_format: 'b64_json',
+        }),
       },
-      body: JSON.stringify({
-        model: imageSettings.model,
-        prompt,
-        size: imageSettings.size || '1024x1024',
-        n: 1,
-        response_format: 'b64_json',
-      }),
-    });
+      timeoutMs,
+      'OpenAI 兼容生图接口',
+    );
     if (!response.ok) throw new Error(`GPT Image 返回 ${response.status}`);
     const data = await response.json();
     return (
@@ -3546,7 +3798,7 @@ ${imageBook}
     await context.saveChat?.();
   }
 
-  async function testPhoneApi(root) {
+  async function testPhoneApi(root, phase = 'testing') {
     if (!getContext() && !getGlobalSettings().phoneApi.enabled) {
       showToast(root, '本地预览未连接真实接口；标签和批量流程可以继续体验', 'info');
       return;
@@ -3557,18 +3809,20 @@ ${imageBook}
     }
 
     coordinatorBusy = true;
-    render(root);
+    setApiStatus(root, 'phone', phase, phase === 'connecting' ? '连接中…' : '正在测试…');
     try {
       const rawText = await requestPhoneAi('test', { connectionTest: true });
       parseCoordinatorResponse(rawText);
       getGlobalSettings().phoneApi.connected = true;
       saveGlobalSettings();
+      setApiStatus(root, 'phone', 'connected', '已连接，响应格式正常');
       showToast(root, '手机 API 连接和返回格式都正常');
     } catch (error) {
       getGlobalSettings().phoneApi.connected = false;
       saveGlobalSettings();
       getChatState().runtime.lastError = error.message;
       saveChatState();
+      setApiStatus(root, 'phone', 'error', `连接失败：${error.message}`);
       showToast(root, `手机 API 测试失败：${error.message}`, 'error');
     } finally {
       coordinatorBusy = false;
@@ -3583,10 +3837,15 @@ ${imageBook}
       showToast(root, '请先填写自定义 API 地址和本次会话密钥', 'error');
       return;
     }
+    setApiStatus(root, 'phone', 'loading', '正在获取模型…');
     try {
-      const response = await fetch(apiEndpoint(settings.url, '/models'), {
-        headers: { Authorization: `Bearer ${key}` },
-      });
+      const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 45)) * 1000;
+      const response = await fetchWithTimeout(
+        apiEndpoint(settings.url, '/models'),
+        { headers: { Authorization: `Bearer ${key}` } },
+        timeoutMs,
+        '模型列表接口',
+      );
       if (!response.ok) throw new Error(`获取模型失败：${response.status}`);
       const data = await response.json();
       settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
@@ -3594,10 +3853,19 @@ ${imageBook}
         .filter(Boolean)
         .sort();
       if (!settings.model && settings.models.length) settings.model = settings.models[0];
+      settings.connected = true;
       saveGlobalSettings();
-      render(root);
+      setApiStatus(
+        root,
+        'phone',
+        'connected',
+        settings.models.length ? `已获取 ${settings.models.length} 个模型` : '接口已连接，但未返回模型',
+      );
       showToast(root, settings.models.length ? `已获取 ${settings.models.length} 个模型` : '接口没有返回模型列表');
     } catch (error) {
+      settings.connected = false;
+      saveGlobalSettings();
+      setApiStatus(root, 'phone', 'error', error.message);
       showToast(root, error.message, 'error');
     }
   }
@@ -3606,7 +3874,50 @@ ${imageBook}
     const phone = getGlobalSettings().phoneApi;
     phone.enabled = true;
     saveGlobalSettings();
-    await testPhoneApi(root);
+    await testPhoneApi(root, 'connecting');
+  }
+
+  async function fetchImageModels(root) {
+    const settings = getGlobalSettings().imageApi;
+    const key = getSessionSecret('image');
+    if (!['openai', 'custom'].includes(settings.transport) || !settings.url || !key) {
+      showToast(root, '请先填写 OpenAI 兼容地址和本次会话生图密钥', 'error');
+      return;
+    }
+    setApiStatus(root, 'image', 'loading', '正在获取生成模型…');
+    try {
+      const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 20)) * 1000;
+      const response = await fetchWithTimeout(
+        apiEndpoint(settings.url, '/models'),
+        { headers: { Authorization: `Bearer ${key}` } },
+        timeoutMs,
+        '生图模型列表接口',
+      );
+      if (!response.ok) throw new Error(`获取生成模型失败：${response.status}`);
+      const data = await response.json();
+      settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
+        .map((item) => (typeof item === 'string' ? item : item?.id))
+        .filter(Boolean)
+        .sort();
+      if (!settings.model && settings.models.length) settings.model = settings.models[0];
+      settings.connected = true;
+      saveGlobalSettings();
+      setApiStatus(
+        root,
+        'image',
+        'connected',
+        settings.models.length ? `已获取 ${settings.models.length} 个模型` : '接口已连接，但未返回模型',
+      );
+      showToast(
+        root,
+        settings.models.length ? `已获取 ${settings.models.length} 个生成模型` : '接口没有返回模型列表',
+      );
+    } catch (error) {
+      settings.connected = false;
+      saveGlobalSettings();
+      setApiStatus(root, 'image', 'error', error.message);
+      showToast(root, error.message, 'error');
+    }
   }
 
   function readImageFile(file, maxEdge = 1280) {
@@ -3947,6 +4258,10 @@ ${imageBook}
 
     if (target.dataset.tpApiSecret) {
       if (target.value !== '••••••••••••') setSessionSecret(target.dataset.tpApiSecret, target.value);
+      const kind = target.dataset.tpApiSecret;
+      if (kind === 'phone') getGlobalSettings().phoneApi.connected = false;
+      if (kind === 'image') getGlobalSettings().imageApi.connected = false;
+      apiRuntime[kind] = { phase: 'idle', message: '', startedAt: 0 };
       return;
     }
 
@@ -3979,7 +4294,25 @@ ${imageBook}
       if (target.dataset.tpGlobalPath === 'phoneApi.maxTokens') {
         value = Math.min(30000, Math.max(256, value || 4096));
       }
+      if (target.dataset.tpGlobalPath === 'phoneApi.timeoutSeconds') {
+        value = Math.min(180, Math.max(10, value || 45));
+      }
+      if (target.dataset.tpGlobalPath === 'imageApi.timeoutSeconds') {
+        value = Math.min(180, Math.max(10, value || 20));
+      }
       setPath(getGlobalSettings(), target.dataset.tpGlobalPath, value);
+      if (
+        ['phoneApi.transport', 'phoneApi.profileId', 'phoneApi.url', 'phoneApi.model'].includes(
+          target.dataset.tpGlobalPath,
+        )
+      ) {
+        getGlobalSettings().phoneApi.connected = false;
+        apiRuntime.phone = { phase: 'idle', message: '', startedAt: 0 };
+      }
+      if (['imageApi.transport', 'imageApi.url', 'imageApi.model'].includes(target.dataset.tpGlobalPath)) {
+        getGlobalSettings().imageApi.connected = false;
+        apiRuntime.image = { phase: 'idle', message: '', startedAt: 0 };
+      }
       saveGlobalSettings();
       if (target.dataset.tpGlobalPath === 'theme') {
         root.dataset.tpTheme = value;
@@ -4018,6 +4351,7 @@ ${imageBook}
 
     if (action === 'open') return openPhone(root);
     if (action === 'close') return closePhone(root);
+    if (action === 'import-current-character') return importCurrentCharacter(root);
     if (action === 'home') {
       ui.view = 'home';
       ui.activeContactId = null;
@@ -4197,7 +4531,9 @@ ${imageBook}
       saveGlobalSettings();
       return render(root);
     }
+    if (action === 'reset-phone-position') return resetPhonePosition(root);
     if (action === 'fetch-phone-models') return fetchPhoneModels(root);
+    if (action === 'fetch-image-models') return fetchImageModels(root);
     if (action === 'connect-phone-api') return connectPhoneApi(root);
     if (action === 'test-phone-api') {
       return testPhoneApi(root);
@@ -4223,6 +4559,18 @@ ${imageBook}
     render(root);
     updateClock(root);
     bindRuntimeEvents(root);
+    bindPhoneDragging(root);
+    if (!installSillyTavernNavEntry(root)) {
+      navObserver = new MutationObserver(() => {
+        if (installSillyTavernNavEntry(root)) {
+          navObserver?.disconnect();
+          navObserver = null;
+        }
+      });
+      navObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    resizeHandler = () => applySavedWindowPosition(root);
+    window.addEventListener('resize', resizeHandler);
 
     root.addEventListener('click', (event) => handleClick(event, root));
     root.addEventListener('input', (event) => handleInput(event, root));
@@ -4246,12 +4594,16 @@ ${imageBook}
 
   function cleanUp() {
     window.clearInterval(clockTimer);
+    window.clearInterval(apiStatusTimer);
     window.clearTimeout(toastTimer);
+    navObserver?.disconnect();
+    if (resizeHandler) window.removeEventListener('resize', resizeHandler);
     const context = getContext();
     for (const { event, handler } of runtimeListeners) {
       context?.eventSource?.removeListener?.(event, handler);
     }
     clearPendingPrompt();
+    document.getElementById(NAV_ENTRY_ID)?.remove();
     document.getElementById(ROOT_ID)?.remove();
   }
 

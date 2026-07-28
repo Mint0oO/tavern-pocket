@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>酒馆小手机 · 0.4.1 本地预览</title>
+    <title>酒馆小手机 · 0.5.0 本地预览</title>
     <link rel="stylesheet" href="style.css" />
     <style>
       body {
@@ -57,11 +57,30 @@
       .preview-copy strong {
         color: #fff;
       }
+
+      .st-preview-nav {
+        display: none;
+      }
+
+      body.is-st-mock .st-preview-nav {
+        position: fixed;
+        bottom: 12px;
+        left: 12px;
+        z-index: 10;
+        display: flex;
+        align-items: center;
+        min-height: 42px;
+        padding: 4px;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        border-radius: 12px;
+        color: #fff;
+        background: rgba(18, 22, 30, 0.92);
+      }
     </style>
   </head>
   <body>
     <main class="preview-copy">
-      <span>LOCAL PREVIEW · 0.4.1</span>
+      <span>LOCAL PREVIEW · 0.5.0</span>
       <h1>酒馆小手机</h1>
       <p>
         这是不连接 SillyTavern 和真实 API 的交互预览。你可以安全体验新版通讯、小总结、相册、外观、预设和接口页面。
@@ -73,6 +92,42 @@
         <li>Cursor 保存修改后，回到本页按 <strong>Ctrl + R</strong> 刷新即可。</li>
       </ol>
     </main>
+    <div id="leftSendForm" class="st-preview-nav" aria-label="模拟酒馆输入栏"></div>
+    <script>
+      if (new URLSearchParams(location.search).has("mock")) {
+        document.body.classList.add("is-st-mock");
+        const extensionSettings = {};
+        const chatMetadata = {};
+        window.SillyTavern = {
+          getContext() {
+            return {
+              extensionSettings,
+              chatMetadata,
+              characterId: 0,
+              name1: "旅行者",
+              name2: "顾临川",
+              characters: [
+                {
+                  name: "顾临川",
+                  description: "安静克制的年轻摄影师，习惯用照片记录重要时刻。",
+                  personality: "话不多，观察细致，表达关心时很自然。",
+                  scenario: "与 user 正在同一座城市生活。",
+                  first_mes: "今天的光线很好。",
+                },
+              ],
+              chat: [],
+              saveSettingsDebounced() {},
+              saveMetadataDebounced() {},
+              saveMetadata() {},
+              saveChat() {},
+              setExtensionPrompt() {},
+              eventSource: { on() {}, removeListener() {} },
+              eventTypes: {},
+            };
+          },
+        };
+      }
+    </script>
     <script src="index.js"></script>
   </body>
 </html>
