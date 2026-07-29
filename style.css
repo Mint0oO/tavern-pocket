@@ -1546,6 +1546,7 @@
 .tp-gallery-item footer {
   display: flex;
   flex-direction: column;
+  position: relative;
   padding: 8px 9px;
 }
 
@@ -1556,6 +1557,21 @@
 .tp-gallery-item footer small {
   color: var(--tp-muted);
   font-size: 8px;
+}
+
+.tp-gallery-item footer button {
+  align-items: center;
+  background: var(--tp-bg-soft);
+  border-radius: 50%;
+  color: var(--tp-muted);
+  display: flex;
+  font-size: 14px;
+  height: 23px;
+  justify-content: center;
+  position: absolute;
+  right: 7px;
+  top: 7px;
+  width: 23px;
 }
 
 .tp-settings {
@@ -3599,12 +3615,24 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 820px), (max-width: 1024px) and (pointer: coarse) {
+  .tp-root {
+    inset: 0;
+  }
+
   .tp-launcher {
     bottom: max(82px, calc(env(safe-area-inset-bottom) + 70px));
+    display: flex !important;
     height: 52px;
     right: 14px;
     width: 52px;
+  }
+
+  .tp-launcher.is-positioned {
+    bottom: max(82px, calc(env(safe-area-inset-bottom) + 70px)) !important;
+    left: auto !important;
+    right: 14px !important;
+    top: auto !important;
   }
 
   .tp-launcher__phone {
@@ -3613,10 +3641,23 @@
   }
 
   .tp-phone {
-    bottom: 0;
+    bottom: 0 !important;
+    height: 100vh;
     height: 100dvh;
-    right: 0;
+    left: 0 !important;
+    max-height: none;
+    max-width: none;
+    right: 0 !important;
+    top: 0 !important;
+    transform-origin: center;
     width: 100vw;
+  }
+
+  .tp-phone.is-positioned {
+    bottom: 0 !important;
+    left: 0 !important;
+    right: 0 !important;
+    top: 0 !important;
   }
 
   .tp-phone__frame {

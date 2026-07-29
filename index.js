@@ -6,8 +6,11 @@
   const ROOT_ID = 'tavern-pocket-root';
   const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.6.1';
+  const VERSION = '0.7.0';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
+  const MAX_GALLERY_ITEMS = 60;
+  const MAX_GALLERY_UPLOAD_BATCH = 4;
+  const MAX_MEDIA_DATA_URL_LENGTH = 700_000;
 
   const clone = (value) => {
     if (typeof structuredClone === 'function') return structuredClone(value);
@@ -261,7 +264,9 @@
   let coordinatorBusy = false;
   let cardImportBusy = false;
   let launcherDraggedRecently = false;
-  let queuedStoryPayload = null;
+  let activeStoryKey = '';
+  const queuedStoryPayloads = [];
+  let documentKeydownHandler = null;
   const runtimeListeners = [];
   const apiRuntime = {
     phone: { phase: 'idle', message: '', startedAt: 0 },
@@ -553,6 +558,16 @@
     }
   }
 
+  function captureSecretInput(root, kind) {
+    const input = root?.querySelector(`[data-tp-api-secret="${kind}"]`);
+    if (!(input instanceof HTMLInputElement)) return;
+    const value = input.value.trim();
+    if (!value) return;
+    setSessionSecret(kind, value);
+    input.value = '';
+    input.dataset.tpSecretSaved = 'true';
+  }
+
   function setPath(target, path, value) {
     const keys = path.split('.');
     let cursor = target;
@@ -583,6 +598,10 @@
   function makeId(prefix = 'item') {
     if (crypto?.randomUUID) return `${prefix}-${crypto.randomUUID()}`;
     return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function galleryCapacity(state = getChatState()) {
+    return Math.max(0, MAX_GALLERY_ITEMS - (state.gallery?.length || 0));
   }
 
   function nowTime() {
@@ -1654,7 +1673,9 @@
         }
         <footer><strong>${escapeHtml(owner ? `${owner.name}的专属图库` : '通用图库')}</strong><small>${escapeHtml(
           item.time || '',
-        )}</small></footer>
+        )}</small><button type="button" data-tp-action="delete-gallery-item" data-tp-gallery-id="${escapeAttribute(
+          item.id,
+        )}" aria-label="删除这张图片">×</button></footer>
       </article>
     `;
   }
@@ -2204,9 +2225,9 @@
     const hasSecret = Boolean(getSessionSecret(kind));
     return `<label class="tp-field tp-field--compact"><span>${escapeHtml(
       label,
-    )}<small>${escapeHtml(help)}</small></span><input type="password" data-tp-api-secret="${escapeAttribute(
+    )}<small>${escapeHtml(help)}${hasSecret ? ' · 当前会话已有密钥，输入新值即可替换' : ''}</small></span><input type="password" data-tp-api-secret="${escapeAttribute(
       kind,
-    )}" value="${hasSecret ? '••••••••••••' : ''}" placeholder="sk-…" autocomplete="off" /></label>`;
+    )}" value="" placeholder="${hasSecret ? '已保存；输入新密钥可替换' : 'sk-…'}" autocomplete="new-password" autocapitalize="off" autocorrect="off" spellcheck="false" data-1p-ignore data-lpignore="true" /></label>`;
   }
 
   function render(root = document.getElementById(ROOT_ID)) {
@@ -2252,10 +2273,17 @@
     if (clock) clock.textContent = nowTime();
   }
 
+  function isMobileViewport() {
+    return (
+      window.matchMedia('(max-width: 820px)').matches ||
+      (window.matchMedia('(pointer: coarse)').matches && window.innerWidth <= 1024)
+    );
+  }
+
   function applySavedWindowPosition(root) {
     const phone = root?.querySelector('.tp-phone');
     if (!phone) return;
-    if (window.matchMedia('(max-width: 640px)').matches) {
+    if (isMobileViewport()) {
       phone.classList.remove('is-positioned');
       phone.style.removeProperty('left');
       phone.style.removeProperty('top');
@@ -2292,6 +2320,14 @@
   function applySavedLauncherPosition(root) {
     const launcher = root?.querySelector('.tp-launcher');
     if (!launcher) return;
+    if (isMobileViewport()) {
+      launcher.classList.remove('is-positioned');
+      launcher.style.removeProperty('left');
+      launcher.style.removeProperty('top');
+      launcher.style.removeProperty('right');
+      launcher.style.removeProperty('bottom');
+      return;
+    }
     const position = getGlobalSettings().launcherPosition || {};
     if (!Number.isFinite(position.x) || !Number.isFinite(position.y)) {
       launcher.classList.remove('is-positioned');
@@ -2317,6 +2353,7 @@
     const launcher = root.querySelector('.tp-launcher');
     if (!launcher) return;
     launcher.addEventListener('pointerdown', (event) => {
+      if (isMobileViewport()) return;
       if (event.button !== 0) return;
       const rect = launcher.getBoundingClientRect();
       const startX = event.clientX;
@@ -2367,7 +2404,7 @@
     if (!phone || !handle) return;
 
     handle.addEventListener('pointerdown', (event) => {
-      if (window.matchMedia('(max-width: 640px)').matches) return;
+      if (isMobileViewport()) return;
       if (event.button !== 0 || event.target.closest('button, input, select, textarea, a')) return;
       const rect = phone.getBoundingClientRect();
       const offsetX = event.clientX - rect.left;
@@ -2431,6 +2468,11 @@
   }
 
   function openPhone(root) {
+    if (isMobileViewport()) {
+      const phone = root.querySelector('.tp-phone');
+      phone?.classList.remove('is-positioned');
+      for (const property of ['left', 'top', 'right', 'bottom']) phone?.style.removeProperty(property);
+    }
     root.classList.add('tp-root--open');
     root.querySelector('.tp-phone')?.setAttribute('aria-hidden', 'false');
     render(root);
@@ -3876,6 +3918,14 @@ ${imageBook}
     for (const groupData of result.groups || []) {
       const memberIds = (groupData.memberIds || []).filter((id) => contactById(id));
       if (!groupData.name || memberIds.length < 2 || !storyEvidenceIsValid(groupData.evidenceQuote)) continue;
+      const groupNameKey = normalizeContactLookup(groupData.name);
+      const memberKey = [...new Set(memberIds)].sort().join('|');
+      const duplicate = state.groups.some(
+        (group) =>
+          normalizeContactLookup(group.name) === groupNameKey &&
+          [...new Set(group.memberIds || [])].sort().join('|') === memberKey,
+      );
+      if (duplicate) continue;
       const id = makeId('group');
       state.groups.push({
         id,
@@ -3943,6 +3993,11 @@ ${imageBook}
     const imageSettings = settings.imageApi;
     const prompt = String(job.prompt || '').trim();
     if (!prompt) return;
+    if (!galleryCapacity(state)) {
+      state.runtime.lastError = `相册已达到 ${MAX_GALLERY_ITEMS} 个项目，请先整理后再生成图片。`;
+      saveChatState();
+      return;
+    }
     const destination = ['dynamic', 'avatar', 'background'].includes(job.destination)
       ? job.destination
       : 'gallery';
@@ -3980,6 +4035,9 @@ ${imageBook}
       const url = await generateImageWithProvider(imageSettings, prompt);
 
       if (!url) throw new Error('生图接口没有返回图片地址或图片数据。');
+      if (url.startsWith('data:') && url.length > MAX_MEDIA_DATA_URL_LENGTH * 1.5) {
+        throw new Error('生成图片体积过大，未写入聊天记录；请降低生图尺寸后重试。');
+      }
       galleryItem.url = url;
       galleryItem.status = 'ready';
       if (dynamicMedia) Object.assign(dynamicMedia, { url, status: 'ready' });
@@ -4188,13 +4246,22 @@ ${imageBook}
   }
 
   async function runCoordinator(root, purpose, extra = {}) {
+    const storyKey = purpose === 'story' ? extra.storyKey || storyEventKey(extra.triggerMessageId) : '';
     if (coordinatorBusy) {
-      if (purpose === 'story') queuedStoryPayload = extra;
-      showToast(root, '手机主 AI 正在处理上一项任务', 'info');
+      if (
+        purpose === 'story' &&
+        storyKey !== activeStoryKey &&
+        !queuedStoryPayloads.some((item) => item.storyKey === storyKey)
+      ) {
+        queuedStoryPayloads.push({ ...extra, storyKey });
+      }
+      if (purpose !== 'story') showToast(root, '手机主 AI 正在处理上一项任务', 'info');
       return null;
     }
 
     coordinatorBusy = true;
+    if (purpose === 'story') activeStoryKey = storyKey;
+    let completed = false;
     render(root);
     try {
       let result;
@@ -4204,6 +4271,13 @@ ${imageBook}
         result = parseCoordinatorResponse(await requestPhoneAi(purpose, extra));
       }
       await applyCoordinatorResult(result, { ...extra, purpose });
+      if (purpose === 'story' && storyKey) {
+        const state = getChatState();
+        if (!state.processedStoryIds.includes(storyKey)) state.processedStoryIds.push(storyKey);
+        state.processedStoryIds = state.processedStoryIds.slice(-100);
+        saveChatState();
+      }
+      completed = true;
       return result;
     } catch (error) {
       getChatState().runtime.lastError = error.message;
@@ -4213,11 +4287,15 @@ ${imageBook}
       return null;
     } finally {
       coordinatorBusy = false;
+      activeStoryKey = '';
       render(root);
-      if (queuedStoryPayload) {
-        const next = queuedStoryPayload;
-        queuedStoryPayload = null;
-        window.setTimeout(() => runCoordinator(root, 'story', next), 50);
+      if (!completed && purpose === 'story' && Number(extra.retryCount || 0) < 2) {
+        const retry = { ...extra, storyKey, retryCount: Number(extra.retryCount || 0) + 1 };
+        if (!queuedStoryPayloads.some((item) => item.storyKey === storyKey)) queuedStoryPayloads.unshift(retry);
+      }
+      if (queuedStoryPayloads.length) {
+        const next = queuedStoryPayloads.shift();
+        window.setTimeout(() => runCoordinator(root, 'story', next), completed ? 80 : 1200);
       }
     }
   }
@@ -4471,6 +4549,7 @@ ${imageBook}
   }
 
   async function testPhoneApi(root, phase = 'testing') {
+    captureSecretInput(root, 'phone');
     if (!getContext() && !getGlobalSettings().phoneApi.enabled) {
       showToast(root, '本地预览未连接真实接口；标签和批量流程可以继续体验', 'info');
       return;
@@ -4503,6 +4582,7 @@ ${imageBook}
   }
 
   async function fetchPhoneModels(root) {
+    captureSecretInput(root, 'phone');
     const settings = getGlobalSettings().phoneApi;
     const key = getSessionSecret('phone');
     if (settings.transport !== 'custom' || !settings.url || !key) {
@@ -4543,6 +4623,7 @@ ${imageBook}
   }
 
   async function connectPhoneApi(root) {
+    captureSecretInput(root, 'phone');
     const phone = getGlobalSettings().phoneApi;
     phone.enabled = true;
     saveGlobalSettings();
@@ -4550,6 +4631,7 @@ ${imageBook}
   }
 
   async function fetchImageModels(root) {
+    captureSecretInput(root, 'image');
     const settings = getGlobalSettings().imageApi;
     const key = getSessionSecret('image');
     if (!['openai', 'custom'].includes(settings.transport) || !settings.url || !key) {
@@ -4604,12 +4686,25 @@ ${imageBook}
         const image = new Image();
         image.onerror = () => reject(new Error('图片格式无法识别'));
         image.onload = () => {
-          const scale = Math.min(1, maxEdge / Math.max(image.naturalWidth, image.naturalHeight));
-          const canvas = document.createElement('canvas');
-          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
-          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
-          canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
-          resolve(canvas.toDataURL('image/jpeg', 0.86));
+          let targetEdge = maxEdge;
+          let quality = 0.82;
+          let dataUrl = '';
+          for (let attempt = 0; attempt < 6; attempt += 1) {
+            const scale = Math.min(1, targetEdge / Math.max(image.naturalWidth, image.naturalHeight));
+            const canvas = document.createElement('canvas');
+            canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+            canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+            canvas.getContext('2d')?.drawImage(image, 0, 0, canvas.width, canvas.height);
+            dataUrl = canvas.toDataURL('image/jpeg', quality);
+            if (dataUrl.length <= MAX_MEDIA_DATA_URL_LENGTH || targetEdge <= 480) break;
+            targetEdge = Math.max(480, Math.round(targetEdge * 0.78));
+            quality = Math.max(0.58, quality - 0.06);
+          }
+          if (dataUrl.length > MAX_MEDIA_DATA_URL_LENGTH * 1.5) {
+            reject(new Error('图片压缩后仍然过大，请先缩小图片再上传'));
+            return;
+          }
+          resolve(dataUrl);
         };
         image.src = String(reader.result || '');
       };
@@ -4730,7 +4825,12 @@ ${imageBook}
       }
       if (target.hasAttribute('data-tp-gallery-upload')) {
         const authorId = target.dataset.tpContactId || 'user';
-        for (const file of files.slice(0, 8)) {
+        const uploadCount = Math.min(files.length, MAX_GALLERY_UPLOAD_BATCH, galleryCapacity());
+        if (!uploadCount) {
+          showToast(root, `相册已达到 ${MAX_GALLERY_ITEMS} 个项目，请先整理后再上传`, 'error');
+          return;
+        }
+        for (const file of files.slice(0, uploadCount)) {
           const dataUrl = await readImageFile(file, 1600);
           getChatState().gallery.unshift({
             id: makeId('image'),
@@ -4745,7 +4845,7 @@ ${imageBook}
         }
         saveChatState();
         render(root);
-        showToast(root, `已上传 ${Math.min(files.length, 8)} 张图片`);
+        showToast(root, `已上传 ${uploadCount} 张图片`);
         return;
       }
       if (target.hasAttribute('data-tp-import-image-book')) {
@@ -4858,11 +4958,14 @@ ${imageBook}
     if (!settings.phoneApi.enabled || !settings.phoneApi.autoObserve) return;
     const state = getChatState();
     const key = storyEventKey(messageId);
-    if (state.processedStoryIds.includes(key)) return;
-    state.processedStoryIds.push(key);
-    state.processedStoryIds = state.processedStoryIds.slice(-100);
-    saveChatState();
-    window.setTimeout(() => runCoordinator(root, 'story', { triggerMessageId: messageId }), 120);
+    if (
+      state.processedStoryIds.includes(key) ||
+      key === activeStoryKey ||
+      queuedStoryPayloads.some((item) => item.storyKey === key)
+    ) {
+      return;
+    }
+    window.setTimeout(() => runCoordinator(root, 'story', { triggerMessageId: messageId, storyKey: key }), 120);
   }
 
   function bindRuntimeEvents(root) {
@@ -4942,8 +5045,8 @@ ${imageBook}
     if (target.hasAttribute('data-tp-image-worldbook-text')) return;
 
     if (target.dataset.tpApiSecret) {
-      if (target.value !== '••••••••••••') setSessionSecret(target.dataset.tpApiSecret, target.value);
       const kind = target.dataset.tpApiSecret;
+      if (target.value.trim()) setSessionSecret(kind, target.value.trim());
       if (kind === 'phone') getGlobalSettings().phoneApi.connected = false;
       if (kind === 'image') getGlobalSettings().imageApi.connected = false;
       apiRuntime[kind] = { phase: 'idle', message: '', startedAt: 0 };
@@ -5188,6 +5291,24 @@ ${imageBook}
       saveChatState();
       return render(root);
     }
+    if (action === 'delete-gallery-item') {
+      const state = getChatState();
+      const item = state.gallery.find((entry) => entry.id === button.dataset.tpGalleryId);
+      if (!item || !window.confirm('确定删除这张图片吗？删除后无法撤销。')) return;
+      state.gallery = state.gallery.filter((entry) => entry.id !== item.id);
+      for (const feed of state.feed) {
+        feed.images = (feed.images || []).filter(
+          (image) => image.url !== item.url || image.prompt !== item.prompt,
+        );
+      }
+      for (const contact of state.contacts) {
+        if (item.url && contact.avatar === item.url) contact.avatar = '';
+        if (item.url && contact.background === item.url) contact.background = '';
+      }
+      saveChatState();
+      render(root);
+      return showToast(root, '图片已删除');
+    }
     if (action === 'add-summary') return addSummary(root);
     if (action === 'save-summaries') return saveSummaries(root);
     if (action === 'generate-summary-range') return generateSummaryRange(root);
@@ -5318,12 +5439,13 @@ ${imageBook}
     root.querySelector('[data-tp-modal]')?.addEventListener('click', (event) => {
       if (event.target === event.currentTarget) closeModal(root);
     });
-    document.addEventListener('keydown', (event) => {
+    documentKeydownHandler = (event) => {
       if (event.key === 'Escape' && root.classList.contains('tp-root--open')) {
         if (root.querySelector('[data-tp-modal]')?.open) closeModal(root);
         else closePhone(root);
       }
-    });
+    };
+    document.addEventListener('keydown', documentKeydownHandler);
 
     clockTimer = window.setInterval(() => updateClock(root), 30_000);
     window.setTimeout(() => {
@@ -5338,6 +5460,7 @@ ${imageBook}
     window.clearTimeout(toastTimer);
     navObserver?.disconnect();
     if (resizeHandler) window.removeEventListener('resize', resizeHandler);
+    if (documentKeydownHandler) document.removeEventListener('keydown', documentKeydownHandler);
     const context = getContext();
     for (const { event, handler } of runtimeListeners) {
       context?.eventSource?.removeListener?.(event, handler);
