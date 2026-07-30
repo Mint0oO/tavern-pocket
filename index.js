@@ -6,7 +6,7 @@
   const ROOT_ID = 'tavern-pocket-root';
   const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.7.1';
+  const VERSION = '0.7.11';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
   const MAX_GALLERY_ITEMS = 60;
   const MAX_GALLERY_UPLOAD_BATCH = 4;
@@ -2016,16 +2016,15 @@
           </select>
         </label>
         ${imageProviderFields(image)}
-        ${
-          ['openai', 'custom'].includes(image.transport)
-            ? `<div class="tp-connection-actions">
-                <button class="tp-secondary-button" type="button" data-tp-action="fetch-image-models" ${
-                  imageBusy ? 'disabled' : ''
-                }>${apiRuntime.image.phase === 'loading' ? '获取中…' : '获取模型'}</button>
-                ${apiStatusMarkup('image', image.connected)}
-              </div>`
-            : ''
-        }
+        <div class="tp-connection-actions">
+          <button class="tp-secondary-button" type="button" data-tp-action="fetch-image-models" ${
+            imageBusy ? 'disabled' : ''
+          }>${apiRuntime.image.phase === 'loading' ? '获取中…' : '获取模型'}</button>
+          <button class="tp-primary-button" type="button" data-tp-action="connect-image-api" ${
+            imageBusy ? 'disabled' : ''
+          }>${apiRuntime.image.phase === 'connecting' ? '连接中…' : '连接'}</button>
+          ${apiStatusMarkup('image', image.connected)}
+        </div>
         <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoAfterStory" ${
           imageGeneration.autoAfterStory ? 'checked' : ''
         } /><span><strong>正文结束后自动判断生图</strong><small>没有完整标记时不会调用生图。</small></span></label>
@@ -2044,29 +2043,33 @@
     if (image.transport === 'comfyui') {
       return `
         ${textField('ComfyUI 地址', 'imageApi.url', image.url, 'http://127.0.0.1:8188')}
-        <label class="tp-field"><span><strong>API 工作流 JSON</strong><small>在 ComfyUI 导出 API 格式，把提示词位置写成 {{prompt}}。</small></span><textarea class="tp-code-editor" data-tp-global-path="imageApi.comfyWorkflow">${escapeHtml(
+        ${imageModelField(image, '工作流模型', '从 object_info 读取；工作流需使用 {{model}}')}
+        <label class="tp-field"><span><strong>API 工作流 JSON</strong><small>提示词写成 {{prompt}}；需要切换模型时写成 {{model}}。</small></span><textarea class="tp-code-editor" data-tp-global-path="imageApi.comfyWorkflow">${escapeHtml(
           image.comfyWorkflow || '',
         )}</textarea></label>
+        ${numberField('请求超时（秒）', 'imageApi.timeoutSeconds', image.timeoutSeconds, 10, 180)}
       `;
     }
     if (image.transport === 'nai') {
       return `
         <div class="tp-inline-note">使用 NovelAI 官方接口。这里只需要填写 NAI 密钥；若使用 One API 或聚合中转，请选择“自定义 OpenAI 兼容接口”。</div>
         ${secretField('NAI 密钥', imageSecretKind('nai'), '仅保存在当前浏览器页面')}
-        ${textField('NAI 模型', 'imageApi.model', image.model, 'nai-diffusion-4-5-full')}
+        ${imageModelField(image, 'NAI 模型', '获取支持的模型或手动填写')}
         <div class="tp-two-fields">
           ${textField('图片尺寸', 'imageApi.size', image.size, '832x1216')}
           ${numberField('采样步数', 'imageApi.naiSteps', image.naiSteps, 1, 50)}
         </div>
         ${textField('反向提示词', 'imageApi.negativePrompt', image.negativePrompt, 'lowres, bad anatomy')}
+        ${numberField('请求超时（秒）', 'imageApi.timeoutSeconds', image.timeoutSeconds, 10, 180)}
       `;
     }
     if (image.transport === 'banana') {
       return `
         ${textField('Gemini API 地址', 'imageApi.url', image.url, 'https://generativelanguage.googleapis.com/v1beta')}
         ${secretField('Gemini API 密钥', imageSecretKind('banana'), '仅保存在当前浏览器页面')}
-        ${textField('图像模型', 'imageApi.model', image.model, 'gemini-3.1-flash-image')}
+        ${imageModelField(image, '图像模型', '从 Gemini 读取或手动填写')}
         ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
+        ${numberField('请求超时（秒）', 'imageApi.timeoutSeconds', image.timeoutSeconds, 10, 180)}
       `;
     }
     return `
@@ -2077,17 +2080,21 @@
         'https://api.openai.com/v1',
       )}
       ${secretField('生图 API 密钥', imageSecretKind(image.transport), '仅保存在当前浏览器页面')}
-      <label class="tp-field tp-field--compact"><span>生成模型</span>
-        <input list="tp-image-model-list" data-tp-global-path="imageApi.model" value="${escapeAttribute(
-          image.model,
-        )}" placeholder="获取模型或手动填写" />
-        <datalist id="tp-image-model-list">${(image.models || [])
-          .map((model) => `<option value="${escapeAttribute(model)}"></option>`)
-          .join('')}</datalist>
-      </label>
+      ${imageModelField(image, '生成模型', '获取模型或手动填写')}
       ${numberField('请求超时（秒）', 'imageApi.timeoutSeconds', image.timeoutSeconds, 10, 180)}
       ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
     `;
+  }
+
+  function imageModelField(image, label, placeholder) {
+    return `<label class="tp-field tp-field--compact"><span>${escapeHtml(label)}</span>
+      <input list="tp-image-model-list" data-tp-global-path="imageApi.model" value="${escapeAttribute(
+        image.model,
+      )}" placeholder="${escapeAttribute(placeholder)}" />
+      <datalist id="tp-image-model-list">${(image.models || [])
+        .map((model) => `<option value="${escapeAttribute(model)}"></option>`)
+        .join('')}</datalist>
+    </label>`;
   }
 
   function appearanceSettingsMarkup(settings) {
@@ -4250,7 +4257,14 @@ ${imageBook}
         .replaceAll('"', '\\"')
         .replaceAll('\r', '')
         .replaceAll('\n', '\\n');
-      const workflow = JSON.parse(imageSettings.comfyWorkflow.replaceAll('{{prompt}}', escapedPrompt));
+      const escapedModel = String(imageSettings.model || '')
+        .replaceAll('\\', '\\\\')
+        .replaceAll('"', '\\"');
+      const workflow = JSON.parse(
+        imageSettings.comfyWorkflow
+          .replaceAll('{{prompt}}', escapedPrompt)
+          .replaceAll('{{model}}', escapedModel),
+      );
       const base = String(imageSettings.url).replace(/\/+$/, '');
       const queued = await fetch(`${base}/prompt`, {
         method: 'POST',
@@ -4746,42 +4760,160 @@ ${imageBook}
     await testPhoneApi(root, 'connecting');
   }
 
-  async function fetchImageModels(root) {
-    const settings = getGlobalSettings().imageApi;
+  function modelIdsFromResponse(data) {
+    const source = Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.models)
+        ? data.models
+        : Array.isArray(data)
+          ? data
+          : [];
+    return [...new Set(
+      source
+        .map((item) => (typeof item === 'string' ? item : item?.id || item?.name || item?.model))
+        .filter(Boolean)
+        .map(String),
+    )].sort();
+  }
+
+  function comfyModelIds(objectInfo) {
+    const models = [];
+    for (const nodeName of ['CheckpointLoaderSimple', 'CheckpointLoader', 'UNETLoader', 'UnetLoaderGGUF']) {
+      const required = objectInfo?.[nodeName]?.input?.required || {};
+      for (const field of ['ckpt_name', 'unet_name', 'model_name']) {
+        const values = required?.[field]?.[0];
+        if (Array.isArray(values)) models.push(...values);
+      }
+    }
+    return [...new Set(models.filter(Boolean).map(String))].sort();
+  }
+
+  async function discoverImageModels(root, settings) {
+    const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 20)) * 1000;
     const secretKind = imageSecretKind(settings.transport);
     captureSecretInput(root, secretKind);
     const key = getSessionSecret(secretKind);
-    if (!['openai', 'custom'].includes(settings.transport) || !settings.url || !key) {
-      showToast(root, '请先填写 OpenAI 兼容地址和本次会话生图密钥', 'error');
-      return;
+
+    if (settings.transport === 'builtin') {
+      if (!getContext()?.executeSlashCommandsWithOptions) {
+        throw new Error('没有检测到 SillyTavern 的命令接口。请确认酒馆版本和 Image Generation 扩展。');
+      }
+      return { models: [], message: '酒馆内置生图的模型由 Image Generation 扩展管理。' };
     }
+    if (settings.transport === 'nai') {
+      return {
+        models: [
+          'nai-diffusion-4-5-full',
+          'nai-diffusion-4-5-curated',
+          'nai-diffusion-4-full',
+          'nai-diffusion-4-curated-preview',
+          'nai-diffusion-3',
+        ],
+        message: '已载入 NovelAI 支持的模型列表',
+      };
+    }
+    if (!settings.url) throw new Error('请先填写生图接口地址。');
+
+    if (settings.transport === 'comfyui') {
+      const response = await fetchWithTimeout(
+        apiEndpoint(settings.url, '/object_info'),
+        {},
+        timeoutMs,
+        'ComfyUI 模型接口',
+      );
+      if (!response.ok) throw new Error(`ComfyUI 模型接口返回 ${response.status}`);
+      const models = comfyModelIds(await response.json());
+      return {
+        models,
+        message: models.length ? `已从 ComfyUI 读取 ${models.length} 个模型` : 'ComfyUI 已响应，但没有发现模型加载节点',
+      };
+    }
+    if (!key) throw new Error('请先填写本次会话生图密钥。');
+
+    if (settings.transport === 'banana') {
+      const endpoint = new URL(apiEndpoint(settings.url, '/models'));
+      endpoint.searchParams.set('key', key);
+      const response = await fetchWithTimeout(endpoint.toString(), {}, timeoutMs, 'Gemini 模型接口');
+      if (!response.ok) throw new Error(`Gemini 模型接口返回 ${response.status}`);
+      const data = await response.json();
+      const candidates = (Array.isArray(data?.models) ? data.models : []).filter((model) =>
+        !Array.isArray(model?.supportedGenerationMethods) ||
+        model.supportedGenerationMethods.includes('generateContent'),
+      );
+      const all = modelIdsFromResponse(candidates).map((model) => model.replace(/^models\//, ''));
+      const imageModels = all.filter((model) => /(image|imagen|banana)/i.test(model));
+      const models = imageModels.length ? imageModels : all;
+      return { models, message: models.length ? `已从 Gemini 读取 ${models.length} 个模型` : 'Gemini 未返回模型' };
+    }
+
+    const data = await fetchOpenAiModels(settings.url, key, timeoutMs, '生图模型列表接口');
+    const all = modelIdsFromResponse(data);
+    const imageModels = all.filter((model) => /(gpt-image|dall-e|image|imagen|flux|stable|recraft|ideogram|kolors)/i.test(model));
+    const models = settings.transport === 'openai' && imageModels.length ? imageModels : all;
+    return { models, message: models.length ? `已获取 ${models.length} 个生成模型` : '接口已响应，但没有返回模型' };
+  }
+
+  async function fetchImageModels(root) {
+    const settings = getGlobalSettings().imageApi;
     setApiStatus(root, 'image', 'loading', '正在获取生成模型…');
     try {
-      const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 20)) * 1000;
-      const data = await fetchOpenAiModels(settings.url, key, timeoutMs, '生图模型列表接口');
-      settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
-        .map((item) => (typeof item === 'string' ? item : item?.id))
-        .filter(Boolean)
-        .sort();
+      const discovery = await discoverImageModels(root, settings);
+      settings.models = discovery.models;
       if (!settings.model && settings.models.length) settings.model = settings.models[0];
       syncActiveImageProvider(settings);
-      settings.connected = true;
       saveGlobalSettings();
-      setApiStatus(
-        root,
-        'image',
-        'connected',
-        settings.models.length ? `已获取 ${settings.models.length} 个模型` : '接口已连接，但未返回模型',
-      );
-      showToast(
-        root,
-        settings.models.length ? `已获取 ${settings.models.length} 个生成模型` : '接口没有返回模型列表',
-      );
+      setApiStatus(root, 'image', 'idle', discovery.message);
+      showToast(root, discovery.message, settings.models.length ? 'success' : 'info');
     } catch (error) {
       settings.connected = false;
       saveGlobalSettings();
       setApiStatus(root, 'image', 'error', error.message);
       showToast(root, error.message, 'error');
+    }
+  }
+
+  async function connectImageApi(root) {
+    const settings = getGlobalSettings().imageApi;
+    setApiStatus(root, 'image', 'connecting', '正在检查生图接口…');
+    try {
+      if (settings.transport === 'nai') {
+        captureSecretInput(root, imageSecretKind('nai'));
+        if (!settings.model || !getSessionSecret(imageSecretKind('nai'))) {
+          throw new Error('请先填写 NAI 模型和本次会话密钥。');
+        }
+        settings.models = (await discoverImageModels(root, settings)).models;
+        settings.connected = true;
+        syncActiveImageProvider(settings);
+        saveGlobalSettings();
+        const message = 'NAI 配置已就绪；密钥和额度会在首次生图时验证';
+        setApiStatus(root, 'image', 'connected', message);
+        showToast(root, message, 'info');
+        return;
+      }
+      if (settings.transport === 'comfyui' && !settings.comfyWorkflow) {
+        throw new Error('请先粘贴 ComfyUI API 工作流 JSON。');
+      }
+      if (settings.transport === 'comfyui') JSON.parse(settings.comfyWorkflow);
+
+      const discovery = await discoverImageModels(root, settings);
+      if (discovery.models.length) {
+        settings.models = discovery.models;
+        if (!settings.model) settings.model = settings.models[0];
+      }
+      if (['banana', 'openai', 'custom'].includes(settings.transport) && !settings.model) {
+        throw new Error('接口已响应，但没有可用模型；请手动填写生成模型。');
+      }
+      settings.connected = true;
+      syncActiveImageProvider(settings);
+      saveGlobalSettings();
+      const message = settings.transport === 'builtin' ? '已检测到酒馆内置生图命令' : '生图接口连接成功';
+      setApiStatus(root, 'image', 'connected', message);
+      showToast(root, message);
+    } catch (error) {
+      settings.connected = false;
+      saveGlobalSettings();
+      setApiStatus(root, 'image', 'error', error.message);
+      showToast(root, `生图接口连接失败：${error.message}`, 'error');
     }
   }
 
@@ -5218,7 +5350,16 @@ ${imageBook}
         globalSettings.phoneApi.connected = false;
         apiRuntime.phone = { phase: 'idle', message: '', startedAt: 0 };
       }
-      if (['imageApi.transport', 'imageApi.url', 'imageApi.model'].includes(target.dataset.tpGlobalPath)) {
+      if (
+        [
+          'imageApi.transport',
+          'imageApi.url',
+          'imageApi.model',
+          'imageApi.comfyWorkflow',
+          'imageApi.naiSampler',
+          'imageApi.naiSteps',
+        ].includes(target.dataset.tpGlobalPath)
+      ) {
         globalSettings.imageApi.connected = false;
         apiRuntime.image = { phase: 'idle', message: '', startedAt: 0 };
       }
@@ -5518,6 +5659,7 @@ ${imageBook}
     if (action === 'reset-phone-position') return resetPhonePosition(root);
     if (action === 'fetch-phone-models') return fetchPhoneModels(root);
     if (action === 'fetch-image-models') return fetchImageModels(root);
+    if (action === 'connect-image-api') return connectImageApi(root);
     if (action === 'connect-phone-api') return connectPhoneApi(root);
     if (action === 'test-phone-api') {
       return testPhoneApi(root);
