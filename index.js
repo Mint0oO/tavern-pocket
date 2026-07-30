@@ -6,11 +6,24 @@
   const ROOT_ID = 'tavern-pocket-root';
   const NAV_ENTRY_ID = 'tavern-pocket-nav-entry';
   const PROMPT_KEY = 'tavern_pocket_pending_events';
-  const VERSION = '0.7.0';
+  const VERSION = '0.7.1';
   const IMAGE_TAG_PATTERN = /\[IMAGE\]([\s\S]*?)\[\/IMAGE\]/gi;
   const MAX_GALLERY_ITEMS = 60;
   const MAX_GALLERY_UPLOAD_BATCH = 4;
   const MAX_MEDIA_DATA_URL_LENGTH = 700_000;
+  const NAI_API_URL = 'https://image.novelai.net';
+  const IMAGE_PROVIDER_DEFAULTS = {
+    nai: { url: NAI_API_URL, model: 'nai-diffusion-4-5-full', models: [], size: '832x1216' },
+    comfyui: { url: 'http://127.0.0.1:8188', model: '', models: [], size: '1024x1024' },
+    banana: {
+      url: 'https://generativelanguage.googleapis.com/v1beta',
+      model: 'gemini-3.1-flash-image',
+      models: [],
+      size: '1024x1024',
+    },
+    openai: { url: 'https://api.openai.com/v1', model: 'gpt-image-1', models: [], size: '1024x1024' },
+    custom: { url: '', model: 'gpt-image-2', models: [], size: '1024x1024' },
+  };
 
   const clone = (value) => {
     if (typeof structuredClone === 'function') return structuredClone(value);
@@ -163,7 +176,7 @@
   };
 
   const DEFAULT_GLOBAL_SETTINGS = {
-    schemaVersion: 7,
+    schemaVersion: 8,
     theme: 'midnight',
     accent: 'blue',
     visualStyle: 'classic',
@@ -214,6 +227,7 @@
       comfyWorkflow: '',
       naiSampler: 'k_euler',
       naiSteps: 28,
+      providerSettings: clone(IMAGE_PROVIDER_DEFAULTS),
     },
     regexRules: clone(DEFAULT_REGEX_RULES),
     presets: clone(DEFAULT_RULES),
@@ -385,6 +399,35 @@
     );
     settings.phoneApi.models ||= [];
     settings.imageApi.models ||= [];
+    settings.imageApi.providerSettings ||= clone(IMAGE_PROVIDER_DEFAULTS);
+    for (const [provider, defaults] of Object.entries(IMAGE_PROVIDER_DEFAULTS)) {
+      settings.imageApi.providerSettings[provider] = mergeDefaults(
+        settings.imageApi.providerSettings[provider],
+        defaults,
+      );
+    }
+    if (previousSchemaVersion < 8) {
+      const transport = settings.imageApi.transport;
+      const provider = settings.imageApi.providerSettings[transport];
+      if (provider && transport !== 'nai') {
+        provider.url = settings.imageApi.url || provider.url;
+        provider.model = settings.imageApi.model || provider.model;
+        provider.models = settings.imageApi.models || provider.models;
+        provider.size = settings.imageApi.size || provider.size;
+      }
+      if (transport === 'nai') {
+        provider.url = NAI_API_URL;
+        if (String(settings.imageApi.model || '').startsWith('nai-')) provider.model = settings.imageApi.model;
+      }
+    }
+    const activeImageProvider = settings.imageApi.providerSettings[settings.imageApi.transport];
+    if (activeImageProvider) {
+      if (settings.imageApi.transport === 'nai') activeImageProvider.url = NAI_API_URL;
+      settings.imageApi.url = activeImageProvider.url;
+      settings.imageApi.model = activeImageProvider.model;
+      settings.imageApi.models = activeImageProvider.models;
+      settings.imageApi.size = activeImageProvider.size;
+    }
     settings.imageApi.timeoutSeconds = Math.min(
       180,
       Math.max(10, Number(settings.imageApi.timeoutSeconds) || 20),
@@ -439,7 +482,7 @@
       settings.activePresetId = settings.presetLibrary[0].id;
     }
     settings.presets = activePresetRules(settings);
-    settings.schemaVersion = 7;
+    settings.schemaVersion = 8;
     return settings;
   }
 
@@ -556,6 +599,36 @@
     } catch {
       // Session storage may be unavailable in restrictive browser modes.
     }
+  }
+
+  function imageSecretKind(transport = getGlobalSettings().imageApi.transport) {
+    const kind = `image:${transport}`;
+    const legacySecret = getSessionSecret('image');
+    if (legacySecret && !getSessionSecret(kind)) {
+      setSessionSecret(kind, legacySecret);
+      setSessionSecret('image', '');
+    }
+    return kind;
+  }
+
+  function syncActiveImageProvider(settings = getGlobalSettings().imageApi) {
+    const provider = settings.providerSettings?.[settings.transport];
+    if (!provider) return;
+    provider.url = settings.transport === 'nai' ? NAI_API_URL : settings.url;
+    provider.model = settings.model;
+    provider.models = settings.models || [];
+    provider.size = settings.size;
+  }
+
+  function activateImageProvider(settings, transport) {
+    syncActiveImageProvider(settings);
+    settings.transport = transport;
+    const provider = settings.providerSettings?.[transport];
+    if (!provider) return;
+    settings.url = transport === 'nai' ? NAI_API_URL : provider.url;
+    settings.model = provider.model;
+    settings.models = provider.models || [];
+    settings.size = provider.size;
   }
 
   function captureSecretInput(root, kind) {
@@ -1978,8 +2051,8 @@
     }
     if (image.transport === 'nai') {
       return `
-        ${textField('NAI 接口地址', 'imageApi.url', image.url, 'https://image.novelai.net')}
-        ${secretField('NAI 密钥', 'image', '仅保存在当前浏览器页面')}
+        <div class="tp-inline-note">使用 NovelAI 官方接口。这里只需要填写 NAI 密钥；若使用 One API 或聚合中转，请选择“自定义 OpenAI 兼容接口”。</div>
+        ${secretField('NAI 密钥', imageSecretKind('nai'), '仅保存在当前浏览器页面')}
         ${textField('NAI 模型', 'imageApi.model', image.model, 'nai-diffusion-4-5-full')}
         <div class="tp-two-fields">
           ${textField('图片尺寸', 'imageApi.size', image.size, '832x1216')}
@@ -1991,7 +2064,7 @@
     if (image.transport === 'banana') {
       return `
         ${textField('Gemini API 地址', 'imageApi.url', image.url, 'https://generativelanguage.googleapis.com/v1beta')}
-        ${secretField('Gemini API 密钥', 'image', '仅保存在当前浏览器页面')}
+        ${secretField('Gemini API 密钥', imageSecretKind('banana'), '仅保存在当前浏览器页面')}
         ${textField('图像模型', 'imageApi.model', image.model, 'gemini-3.1-flash-image')}
         ${textField('图片尺寸', 'imageApi.size', image.size, '1024x1024')}
       `;
@@ -2003,7 +2076,7 @@
         image.url,
         'https://api.openai.com/v1',
       )}
-      ${secretField('生图 API 密钥', 'image', '仅保存在当前浏览器页面')}
+      ${secretField('生图 API 密钥', imageSecretKind(image.transport), '仅保存在当前浏览器页面')}
       <label class="tp-field tp-field--compact"><span>生成模型</span>
         <input list="tp-image-model-list" data-tp-global-path="imageApi.model" value="${escapeAttribute(
           image.model,
@@ -2243,6 +2316,8 @@
     );
     const stage = root.querySelector('[data-tp-stage]');
     if (!stage) return;
+    const previousSettingsScroll =
+      ui.view === 'about' ? stage.querySelector('.tp-page-scroll')?.scrollTop ?? null : null;
 
     if (ui.view === 'communication') {
       if (ui.contactProfileId) stage.innerHTML = contactProfileMarkup(ui.contactProfileId);
@@ -2263,6 +2338,10 @@
       applySavedWindowPosition(root);
       applySavedLauncherPosition(root);
       refreshApiStatus(root);
+      if (previousSettingsScroll !== null) {
+        const settingsScroll = root.querySelector('[data-tp-stage] .tp-page-scroll');
+        if (settingsScroll) settingsScroll.scrollTop = previousSettingsScroll;
+      }
       const messages = root.querySelector('[data-tp-thread-messages]');
       if (messages) messages.scrollTop = messages.scrollHeight;
     });
@@ -3538,6 +3617,39 @@ ${imageBook}
     }
   }
 
+  async function fetchOpenAiModels(baseUrl, key, timeoutMs, label) {
+    const context = getContext();
+    if (context?.getRequestHeaders) {
+      const response = await fetchWithTimeout(
+        '/api/backends/chat-completions/status',
+        {
+          method: 'POST',
+          headers: context.getRequestHeaders(),
+          body: JSON.stringify({
+            chat_completion_source: 'custom',
+            custom_url: String(baseUrl).trim().replace(/\/+$/, ''),
+            custom_include_headers: `Authorization: "Bearer ${key}"`,
+          }),
+        },
+        timeoutMs,
+        label,
+      );
+      const data = await response.json().catch(() => ({}));
+      if (data?.error) throw new Error(data.error.message || JSON.stringify(data.error));
+      if (!response.ok) throw new Error(`${label}返回 ${response.status}`);
+      return data;
+    }
+
+    const response = await fetchWithTimeout(
+      apiEndpoint(baseUrl, '/models'),
+      { headers: { Authorization: `Bearer ${key}` } },
+      timeoutMs,
+      label,
+    );
+    if (!response.ok) throw new Error(`${label}返回 ${response.status}`);
+    return response.json();
+  }
+
   async function promiseWithTimeout(promise, timeoutMs, label = '接口') {
     let timer;
     try {
@@ -3616,15 +3728,23 @@ ${imageBook}
       throw new Error('自定义手机 API 的地址、模型和本次会话密钥都必须填写。');
     }
 
+    const context = getContext();
+    const useTavernProxy = Boolean(context?.getRequestHeaders);
     const response = await fetchWithTimeout(
-      apiEndpoint(settings.url, '/chat/completions'),
+      useTavernProxy ? '/api/backends/chat-completions/generate' : apiEndpoint(settings.url, '/chat/completions'),
       {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${key}`,
-        },
+        headers: useTavernProxy
+          ? context.getRequestHeaders()
+          : { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
         body: JSON.stringify({
+          ...(useTavernProxy
+            ? {
+                chat_completion_source: 'custom',
+                custom_url: String(settings.url).trim().replace(/\/+$/, ''),
+                custom_include_headers: `Authorization: "Bearer ${key}"`,
+              }
+            : {}),
           model: settings.model,
           messages,
           temperature: Number(settings.temperature) || 0.8,
@@ -3642,6 +3762,9 @@ ${imageBook}
     }
 
     const data = await response.json();
+    if (data?.error) {
+      throw new Error(`手机 API 返回错误：${data.error.message || JSON.stringify(data.error)}`);
+    }
     return String(data?.choices?.[0]?.message?.content || '');
   }
 
@@ -4156,7 +4279,7 @@ ${imageBook}
       throw new Error('ComfyUI 在 60 秒内没有完成图片。');
     }
 
-    const key = getSessionSecret('image');
+    const key = getSessionSecret(imageSecretKind(imageSettings.transport));
     if (!imageSettings.url || !imageSettings.model || !key) {
       throw new Error('当前生图接口的地址、模型和本次会话密钥都必须填写。');
     }
@@ -4592,14 +4715,7 @@ ${imageBook}
     setApiStatus(root, 'phone', 'loading', '正在获取模型…');
     try {
       const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 45)) * 1000;
-      const response = await fetchWithTimeout(
-        apiEndpoint(settings.url, '/models'),
-        { headers: { Authorization: `Bearer ${key}` } },
-        timeoutMs,
-        '模型列表接口',
-      );
-      if (!response.ok) throw new Error(`获取模型失败：${response.status}`);
-      const data = await response.json();
+      const data = await fetchOpenAiModels(settings.url, key, timeoutMs, '模型列表接口');
       settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
         .map((item) => (typeof item === 'string' ? item : item?.id))
         .filter(Boolean)
@@ -4631,9 +4747,10 @@ ${imageBook}
   }
 
   async function fetchImageModels(root) {
-    captureSecretInput(root, 'image');
     const settings = getGlobalSettings().imageApi;
-    const key = getSessionSecret('image');
+    const secretKind = imageSecretKind(settings.transport);
+    captureSecretInput(root, secretKind);
+    const key = getSessionSecret(secretKind);
     if (!['openai', 'custom'].includes(settings.transport) || !settings.url || !key) {
       showToast(root, '请先填写 OpenAI 兼容地址和本次会话生图密钥', 'error');
       return;
@@ -4641,19 +4758,13 @@ ${imageBook}
     setApiStatus(root, 'image', 'loading', '正在获取生成模型…');
     try {
       const timeoutMs = Math.min(180, Math.max(10, Number(settings.timeoutSeconds) || 20)) * 1000;
-      const response = await fetchWithTimeout(
-        apiEndpoint(settings.url, '/models'),
-        { headers: { Authorization: `Bearer ${key}` } },
-        timeoutMs,
-        '生图模型列表接口',
-      );
-      if (!response.ok) throw new Error(`获取生成模型失败：${response.status}`);
-      const data = await response.json();
+      const data = await fetchOpenAiModels(settings.url, key, timeoutMs, '生图模型列表接口');
       settings.models = (Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [])
         .map((item) => (typeof item === 'string' ? item : item?.id))
         .filter(Boolean)
         .sort();
       if (!settings.model && settings.models.length) settings.model = settings.models[0];
+      syncActiveImageProvider(settings);
       settings.connected = true;
       saveGlobalSettings();
       setApiStatus(
@@ -5048,14 +5159,18 @@ ${imageBook}
       const kind = target.dataset.tpApiSecret;
       if (target.value.trim()) setSessionSecret(kind, target.value.trim());
       if (kind === 'phone') getGlobalSettings().phoneApi.connected = false;
-      if (kind === 'image') getGlobalSettings().imageApi.connected = false;
-      apiRuntime[kind] = { phase: 'idle', message: '', startedAt: 0 };
+      if (kind.startsWith('image:')) getGlobalSettings().imageApi.connected = false;
+      apiRuntime[kind === 'phone' ? 'phone' : 'image'] = { phase: 'idle', message: '', startedAt: 0 };
       return;
     }
 
     if (target.dataset.tpGlobalPath) {
+      if (target.dataset.tpGlobalPath === 'imageApi.transport') return;
       const value = target.type === 'number' ? Number(target.value) : target.value;
       setPath(getGlobalSettings(), target.dataset.tpGlobalPath, value);
+      if (target.dataset.tpGlobalPath.startsWith('imageApi.') && target.dataset.tpGlobalPath !== 'imageApi.transport') {
+        syncActiveImageProvider();
+      }
       saveGlobalSettings();
       if (['imageApi.comfyWorkflow'].includes(target.dataset.tpGlobalPath)) return;
     }
@@ -5088,17 +5203,23 @@ ${imageBook}
       if (target.dataset.tpGlobalPath === 'imageApi.timeoutSeconds') {
         value = Math.min(180, Math.max(10, value || 20));
       }
-      setPath(getGlobalSettings(), target.dataset.tpGlobalPath, value);
+      const globalSettings = getGlobalSettings();
+      if (target.dataset.tpGlobalPath === 'imageApi.transport') {
+        activateImageProvider(globalSettings.imageApi, value);
+      } else {
+        setPath(globalSettings, target.dataset.tpGlobalPath, value);
+        if (target.dataset.tpGlobalPath.startsWith('imageApi.')) syncActiveImageProvider(globalSettings.imageApi);
+      }
       if (
         ['phoneApi.transport', 'phoneApi.profileId', 'phoneApi.url', 'phoneApi.model'].includes(
           target.dataset.tpGlobalPath,
         )
       ) {
-        getGlobalSettings().phoneApi.connected = false;
+        globalSettings.phoneApi.connected = false;
         apiRuntime.phone = { phase: 'idle', message: '', startedAt: 0 };
       }
       if (['imageApi.transport', 'imageApi.url', 'imageApi.model'].includes(target.dataset.tpGlobalPath)) {
-        getGlobalSettings().imageApi.connected = false;
+        globalSettings.imageApi.connected = false;
         apiRuntime.image = { phase: 'idle', message: '', startedAt: 0 };
       }
       saveGlobalSettings();
