@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>酒馆小手机 · 0.7.1 本地预览</title>
+    <title>酒馆小手机 · 0.7.11 本地预览</title>
     <link rel="stylesheet" href="style.css" />
     <style>
       body {
@@ -80,7 +80,7 @@
   </head>
   <body>
     <main class="preview-copy">
-      <span>LOCAL PREVIEW · 0.7.1</span>
+      <span>LOCAL PREVIEW · 0.7.11</span>
       <h1>酒馆小手机</h1>
       <p>
         这是不连接 SillyTavern 和真实 API 的交互预览。你可以安全体验新版通讯、小总结、相册、外观、预设和接口页面。
@@ -99,45 +99,6 @@
         document.body.classList.add("is-st-mock");
         const extensionSettings = {};
         const chatMetadata = {};
-        const character =
-          mockMode === "world"
-            ? {
-                name: "星露谷物语",
-                description: "一张包含鹈鹕镇多名居民与地点设定的群像世界卡。",
-                scenario: "user 刚刚搬到星露谷，开始认识镇上的居民。",
-                character_book: {
-                  entries: [
-                    {
-                      name: "世界观设定",
-                      key: [],
-                      content: "星露谷与鹈鹕镇的地点、季节和生活规则。",
-                    },
-                    {
-                      name: "角色速览",
-                      key: [],
-                      content:
-                        "- 姓名：亚历克斯\n性别：男\n年龄：青年\n备注：热爱运动，梦想成为职业运动员。\n\n- 姓名：艾利欧特\n性别：男\n年龄：青年\n备注：住在海边小屋的作家。",
-                    },
-                    {
-                      name: "MVU变量初始化",
-                      key: [],
-                      content: "初始化季节、日期、体力与农场经营变量。",
-                    },
-                    {
-                      name: "MVU变量更新规则",
-                      key: [],
-                      content: "每轮正文结束后更新变量并输出指定格式。",
-                    },
-                  ],
-                },
-              }
-            : {
-                name: "顾临川",
-                description: "安静克制的年轻摄影师，习惯用照片记录重要时刻。",
-                personality: "话不多，观察细致，表达关心时很自然。",
-                scenario: "与 user 正在同一座城市生活。",
-                first_mes: "今天的光线很好。",
-              };
         const extensionMenu = document.createElement("div");
         extensionMenu.id = "extensionsMenu";
         extensionMenu.hidden = true;
@@ -147,10 +108,10 @@
             return {
               extensionSettings,
               chatMetadata,
-              characterId: 0,
-              name1: "旅行者",
-              name2: character.name,
-              characters: [character],
+              characterId: undefined,
+              name1: "{{user}}",
+              name2: "{{char}}",
+              characters: [],
               chat: [],
               saveSettingsDebounced() {},
               saveMetadataDebounced() {},
@@ -162,24 +123,6 @@
             };
           },
         };
-        if (mockMode === "friend") {
-          chatMetadata.tavern_pocket_state = {
-            schemaVersion: 6,
-            friendRequests: [
-              {
-                id: "friend-request-demo",
-                name: "亚历克斯",
-                initial: "亚",
-                color: "#78b7ac",
-                reason: "刚才聊得很开心，以后一起训练吧。",
-                signature: "下一场比赛也要赢。",
-                publicId: "ALEX-14",
-                evidenceQuote: "亚历克斯把自己的联系方式写给了旅行者。",
-                createdAt: new Date().toISOString(),
-              },
-            ],
-          };
-        }
       }
     </script>
     <script src="index.js"></script>

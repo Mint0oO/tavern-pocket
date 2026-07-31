@@ -11,6 +11,7 @@
   const MAX_GALLERY_ITEMS = 60;
   const MAX_GALLERY_UPLOAD_BATCH = 4;
   const MAX_MEDIA_DATA_URL_LENGTH = 700_000;
+  const MEDIA_UPLOAD_FOLDER = 'TavernPocket';
   const NAI_API_URL = 'https://image.novelai.net';
   const IMAGE_PROVIDER_DEFAULTS = {
     nai: { url: NAI_API_URL, model: 'nai-diffusion-4-5-full', models: [], size: '832x1216' },
@@ -160,10 +161,10 @@
       },
       {
         id: 'image-tag-format',
-        name: '生图标记格式',
+        name: '生图任务格式',
         enabled: true,
         content:
-          '需要生图时，仅在 JSON 结果之后输出完整标记：[IMAGE]{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"完整提示词"}[/IMAGE]。不需要时不得输出标记。',
+          '需要生图时，优先在 JSON 的 imageJobs 数组中输出 {"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"完整提示词"}；也兼容在 JSON 后输出完整 [IMAGE]...[/IMAGE] 标记。不需要时 imageJobs 必须为空。',
       },
       {
         id: 'image-prompt-example',
@@ -176,7 +177,7 @@
   };
 
   const DEFAULT_GLOBAL_SETTINGS = {
-    schemaVersion: 8,
+    schemaVersion: 9,
     theme: 'midnight',
     accent: 'blue',
     visualStyle: 'classic',
@@ -191,9 +192,9 @@
       y: null,
     },
     profile: {
-      name: '旅行者',
-      id: 'TP-10001',
-      signature: '正在故事里旅行。',
+      name: '{{user}}',
+      id: '',
+      signature: '',
       avatar: '',
     },
     contextTurns: 3,
@@ -237,7 +238,7 @@
   };
 
   const DEFAULT_CHAT_STATE = {
-    schemaVersion: 6,
+    schemaVersion: 7,
     summaries: [
       {
         id: 'summary-1',
@@ -391,7 +392,11 @@
         });
       }
     }
-    settings.profile.signature ||= '正在故事里旅行。';
+    if (previousSchemaVersion < 9) {
+      if (!settings.profile.name || settings.profile.name === '旅行者') settings.profile.name = '{{user}}';
+      if (settings.profile.id === 'TP-10001') settings.profile.id = '';
+      if (settings.profile.signature === '正在故事里旅行。') settings.profile.signature = '';
+    }
     settings.phoneApi.maxTokens = Math.min(30000, Math.max(256, Number(settings.phoneApi.maxTokens) || 4096));
     settings.phoneApi.timeoutSeconds = Math.min(
       180,
@@ -482,7 +487,7 @@
       settings.activePresetId = settings.presetLibrary[0].id;
     }
     settings.presets = activePresetRules(settings);
-    settings.schemaVersion = 8;
+    settings.schemaVersion = 9;
     return settings;
   }
 
@@ -553,6 +558,7 @@
       contact.background ||= '';
       contact.backgroundStyle ||= 'aurora';
       contact.characterCard ||= null;
+      contact.artStatus = mergeDefaults(contact.artStatus || {}, { avatar: '', background: '' });
       if (typeof contact.needsIdentityArt !== 'boolean') contact.needsIdentityArt = !contact.avatar;
     }
     state.groups ||= [];
@@ -563,7 +569,7 @@
     state.stickers ||= [];
     state.deferredForPhone ||= [];
     for (const item of state.gallery || []) item.source ||= 'ai';
-    state.schemaVersion = 6;
+    state.schemaVersion = 7;
     return state;
   }
 
@@ -677,6 +683,110 @@
     return Math.max(0, MAX_GALLERY_ITEMS - (state.gallery?.length || 0));
   }
 
+  function isEmbeddedImage(value) {
+    return /^data:image\/[a-z0-9.+-]+;base64,/i.test(String(value || ''));
+  }
+
+  async function persistImageUrl(value, label = 'image') {
+    const url = String(value || '').trim();
+    if (!isEmbeddedImage(url)) return url;
+    if (!getContext()) {
+      if (url.length > MAX_MEDIA_DATA_URL_LENGTH * 1.5) {
+        throw new Error('图片体积过大，请降低尺寸后重试。');
+      }
+      return url;
+    }
+    const match = url.match(/^data:image\/([a-z0-9.+-]+);base64,(.+)$/is);
+    if (!match) throw new Error('图片数据格式无法识别。');
+    const extension = ({ jpeg: 'jpg', 'svg+xml': 'svg' })[match[1].toLowerCase()] || match[1].toLowerCase();
+    try {
+      const { saveBase64AsFile } = await import('/scripts/utils.js');
+      const fileName = `${String(label || 'image').replace(/[^a-z0-9_-]+/gi, '_').slice(0, 40)}_${Date.now()}_${Math.random()
+        .toString(36)
+        .slice(2, 7)}`;
+      return await saveBase64AsFile(match[2], MEDIA_UPLOAD_FOLDER, fileName, extension);
+    } catch (error) {
+      throw new Error(`图片无法保存到酒馆文件目录：${error?.message || error}`);
+    }
+  }
+
+  async function migrateEmbeddedMedia(root) {
+    if (!getContext()) return;
+    const settings = getGlobalSettings();
+    const state = getChatState();
+    const cache = new Map();
+    let changedGlobal = false;
+    let changedChat = false;
+    let failures = 0;
+    const convert = async (value, label) => {
+      if (!isEmbeddedImage(value)) return value;
+      if (cache.has(value)) return cache.get(value);
+      try {
+        const saved = await persistImageUrl(value, label);
+        cache.set(value, saved);
+        return saved;
+      } catch (error) {
+        failures += 1;
+        console.error(`[${MODULE_ID}] 迁移内嵌图片失败。`, error);
+        return value;
+      }
+    };
+    for (const key of ['avatar', 'wallpaper']) {
+      const next = await convert(settings.profile?.[key] ?? settings[key], `profile_${key}`);
+      if (key === 'avatar' && next !== settings.profile?.avatar) {
+        settings.profile.avatar = next;
+        changedGlobal = true;
+      } else if (key === 'wallpaper' && next !== settings.wallpaper) {
+        settings.wallpaper = next;
+        changedGlobal = true;
+      }
+    }
+    for (const contact of [...(state.contacts || []), ...(state.groups || [])]) {
+      for (const key of ['avatar', 'background']) {
+        const next = await convert(contact[key], `${contact.id}_${key}`);
+        if (next !== contact[key]) {
+          contact[key] = next;
+          changedChat = true;
+        }
+      }
+    }
+    for (const item of state.gallery || []) {
+      const next = await convert(item.url, `gallery_${item.id}`);
+      if (next !== item.url) {
+        item.url = next;
+        changedChat = true;
+      }
+    }
+    for (const sticker of state.stickers || []) {
+      const next = await convert(sticker.url, `sticker_${sticker.id}`);
+      if (next !== sticker.url) {
+        sticker.url = next;
+        changedChat = true;
+      }
+    }
+    for (const feed of state.feed || []) {
+      feed.images = await Promise.all(
+        (feed.images || []).map(async (image, index) => {
+          if (typeof image === 'string') {
+            const next = await convert(image, `feed_${feed.id}_${index}`);
+            if (next !== image) changedChat = true;
+            return next;
+          }
+          const next = await convert(image?.url, `feed_${feed.id}_${index}`);
+          if (next !== image?.url) {
+            image.url = next;
+            changedChat = true;
+          }
+          return image;
+        }),
+      );
+    }
+    if (changedGlobal) saveGlobalSettings();
+    if (changedChat) saveChatState();
+    if (changedGlobal || changedChat) render(root);
+    if (failures) showToast(root, `${failures} 张旧图片未能迁移到酒馆文件目录`, 'error');
+  }
+
   function nowTime() {
     return new Intl.DateTimeFormat('zh-CN', {
       hour: '2-digit',
@@ -762,11 +872,16 @@
     return getChatState().contacts.find((contact) => contact.id === id) || null;
   }
 
+  function profileDisplayName(profile = getGlobalSettings().profile) {
+    const name = String(profile?.name || '{{user}}');
+    return name === '{{user}}' ? getContext()?.name1 || name : name;
+  }
+
   function profileAvatarMarkup(profile, size = 'large') {
-    const name = profile.name || '旅';
+    const name = profileDisplayName(profile);
     const content = profile.avatar
       ? `<img src="${escapeAttribute(profile.avatar)}" alt="" />`
-      : `<span>${escapeHtml(name.slice(0, 1))}</span>`;
+      : `<span>${escapeHtml(name === '{{user}}' ? '我' : name.slice(0, 1))}</span>`;
     return `<span class="tp-avatar tp-avatar--${size} tp-avatar--profile">${content}</span>`;
   }
 
@@ -787,7 +902,7 @@
   }
 
   function contactName(id) {
-    if (id === 'user') return getGlobalSettings().profile.name;
+    if (id === 'user') return profileDisplayName();
     return contactById(id)?.name || groupById(id)?.name || '未知角色';
   }
 
@@ -855,7 +970,7 @@
     const clip = (value, max = 12000) => String(value || '').trim().slice(0, max);
     const card = {
       available: true,
-      sourceId: String(context?.characterId ?? character.avatar ?? character.name ?? ''),
+      sourceId: String(character.avatar || character.data?.avatar || character.name || ''),
       name: clip(character.name || context?.name2 || '当前角色卡', 120),
       description: clip(character.description),
       personality: clip(character.personality),
@@ -1098,8 +1213,8 @@
         <button class="tp-profile-chip tp-profile-chip--comm" type="button" data-tp-action="edit-profile">
           ${profileAvatarMarkup(profile, 'medium')}
           <span>
-            <strong>${escapeHtml(profile.name)}</strong>
-            <small>${escapeHtml(profile.id)}${profile.signature ? ` · ${escapeHtml(profile.signature)}` : ''} ›</small>
+            <strong>${escapeHtml(profileDisplayName(profile))}</strong>
+            <small>${escapeHtml([profile.id, profile.signature].filter(Boolean).join(' · ') || '编辑个人资料')} ›</small>
           </span>
         </button>
         <button class="tp-comm-add" type="button" data-tp-action="toggle-plus-menu" aria-label="新增">${iconMarkup(
@@ -1494,7 +1609,7 @@
       : isGroup
         ? contactById(message.authorId) || partner
         : partner;
-    const actorName = isUser ? getGlobalSettings().profile.name : actor?.name || partner?.name || '角色';
+    const actorName = isUser ? profileDisplayName() : actor?.name || partner?.name || '角色';
     const status = ['queued', 'draft'].includes(message.status)
       ? ' · 待处理'
       : message.status === 'deferred'
@@ -1576,6 +1691,22 @@
     `;
   }
 
+  function contactArtStatusMarkup(contact, artKind) {
+    const status = contact?.artStatus?.[artKind] || '';
+    if (!status) return '';
+    const loading = ['prompting', 'generating'].includes(status);
+    const text = status === 'prompting'
+      ? '正在准备生图提示词…'
+      : status === 'generating'
+        ? '图片生成中…'
+        : '生成失败，请检查生图设置';
+    return `<span class="tp-profile-art-status tp-profile-art-status--${escapeAttribute(artKind)} ${
+      loading ? 'is-loading' : 'is-error'
+    }">${loading ? '<span class="tp-loading-spinner" aria-hidden="true"></span>' : '<b>!</b>'}<span>${escapeHtml(
+      text,
+    )}</span></span>`;
+  }
+
   function contactProfileMarkup(contactId) {
     const contact = contactById(contactId);
     if (!contact) return communicationMarkup();
@@ -1593,10 +1724,14 @@
           <button class="tp-small-button" type="button" data-tp-action="edit-contact" data-tp-contact-id="${escapeAttribute(
             contact.id,
           )}">编辑</button>
+          ${contactArtStatusMarkup(contact, 'background')}
         </header>
         <main class="tp-contact-profile">
           <div class="tp-profile-identity">
-            ${contactAvatarMarkup(contact, 'hero')}
+            <span class="tp-profile-avatar-slot">
+              ${contactAvatarMarkup(contact, 'hero')}
+              ${contactArtStatusMarkup(contact, 'avatar')}
+            </span>
             <div>
               <h2>${escapeHtml(contact.name)}</h2>
               <span>${escapeHtml(contact.publicId || '未设置公开 ID')}</span>
@@ -1733,16 +1868,24 @@
 
   function galleryItemMarkup(item) {
     const owner = contactById(item.authorId);
+    const loading = ['prompting', 'generating'].includes(item.status);
+    const statusText =
+      item.status === 'prompting'
+        ? '正在让手机 AI 编写生图提示词…'
+        : item.status === 'generating'
+          ? `正在生成：${item.prompt || '图片'}`
+          : item.status === 'error'
+            ? `生成失败：${item.error || '请检查生图接口设置'}`
+            : item.prompt || '等待启用生图功能';
     return `
       <article class="tp-gallery-item ${item.status !== 'ready' ? 'is-placeholder' : ''}">
         ${
           item.url
             ? `<img src="${escapeAttribute(item.url)}" alt="${escapeAttribute(item.prompt || '相册照片')}" />`
-            : `<div><span>${iconMarkup('image')}</span><small>${escapeHtml(
-                item.status === 'waiting'
-                  ? item.prompt || '等待配置生图 API'
-                  : `生成中：${item.prompt || ''}`,
-              )}</small></div>`
+            : `<div class="tp-gallery-placeholder tp-gallery-placeholder--${escapeAttribute(item.status || 'waiting')}">
+                ${loading ? '<span class="tp-loading-spinner" aria-hidden="true"></span>' : `<span>${iconMarkup('image')}</span>`}
+                <small>${escapeHtml(statusText)}</small>
+              </div>`
         }
         <footer><strong>${escapeHtml(owner ? `${owner.name}的专属图库` : '通用图库')}</strong><small>${escapeHtml(
           item.time || '',
@@ -1836,7 +1979,7 @@
           ? stickerGalleryMarkup(state)
           : ui.galleryTab === 'people'
             ? personalGalleryMarkup(state)
-            : galleryCollectionMarkup(aiItems, '手机 AI 输出完整 IMAGE 标记后，生图任务会出现在这里。');
+            : galleryCollectionMarkup(aiItems, '手机 AI 返回 imageJobs 或兼容的完整 IMAGE 标记后，生图任务会出现在这里。');
     return `
       <section class="tp-screen tp-page-screen">
         ${genericHeader('图库', '图片、专属图库和表情包分开保存')}
@@ -2001,7 +2144,7 @@
         </div>
         <div class="tp-inline-note">${
           imageGeneration.enabled
-            ? '已启用：手机主 AI 会接收生图世界书，并可输出完整 IMAGE 标记。'
+            ? '已启用：手机主 AI 会接收生图世界书，并可返回 imageJobs 生图任务。'
             : '已关闭：不会发送生图世界书，也不会请求任何生图模型。'
         }</div>
         <label class="tp-field tp-field--compact">
@@ -2027,7 +2170,7 @@
         </div>
         <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoAfterStory" ${
           imageGeneration.autoAfterStory ? 'checked' : ''
-        } /><span><strong>正文结束后自动判断生图</strong><small>没有完整标记时不会调用生图。</small></span></label>
+        } /><span><strong>正文结束后自动判断生图</strong><small>没有 imageJobs 或完整兼容标记时不会调用生图。</small></span></label>
         <label class="tp-check-row"><input type="checkbox" data-tp-global-path="imageGeneration.autoContactArt" ${
           imageGeneration.autoContactArt ? 'checked' : ''
         } /><span><strong>新角色自动补全头像和背景</strong><small>第一次识别到新角色后请求主 AI 编写专属提示词。</small></span></label>
@@ -2267,7 +2410,7 @@
           .join('')}
       </div>
       <button class="tp-secondary-button tp-full-button" type="button" data-tp-action="add-image-rule">＋ 新增生图规则</button>
-      <div class="tp-inline-note">完整生图标记固定为 <strong>[IMAGE]...[/IMAGE]</strong>。只有检测到完整标记时，提示词才会送往生图模块。</div>
+      <div class="tp-inline-note">推荐由主 AI 返回 JSON 的 <strong>imageJobs</strong>；同时兼容完整的 <strong>[IMAGE]...[/IMAGE]</strong> 标记。</div>
     `;
   }
 
@@ -2817,8 +2960,8 @@
 
   function saveProfileFromModal(root) {
     const settings = getGlobalSettings();
-    settings.profile.name = readModalValue(root, 'tp-modal-profile-name') || '旅行者';
-    settings.profile.id = readModalValue(root, 'tp-modal-profile-id') || 'TP-10001';
+    settings.profile.name = readModalValue(root, 'tp-modal-profile-name') || '{{user}}';
+    settings.profile.id = readModalValue(root, 'tp-modal-profile-id');
     settings.profile.signature = readModalValue(root, 'tp-modal-profile-signature');
     if (ui.modal?.uploads?.avatar) settings.profile.avatar = ui.modal.uploads.avatar;
     saveGlobalSettings();
@@ -3013,8 +3156,14 @@
         };
         existing.importOrigin ||= 'manual';
       }
-      if (uploadedAvatar) existing.avatar = uploadedAvatar;
-      if (uploadedBackground) existing.background = uploadedBackground;
+      if (uploadedAvatar) {
+        existing.avatar = uploadedAvatar;
+        setContactArtStatus(existing, 'avatar', '');
+      }
+      if (uploadedBackground) {
+        existing.background = uploadedBackground;
+        setContactArtStatus(existing, 'background', '');
+      }
     } else {
       const id = makeId('contact');
       savedId = id;
@@ -3029,6 +3178,7 @@
         avatar: uploadedAvatar,
         background: uploadedBackground,
         backgroundStyle,
+        artStatus: { avatar: '', background: '' },
         needsIdentityArt: !uploadedAvatar,
         sourceCharacterId:
           linkedDetails && linkedCard ? `${linkedCard.sourceId || linkedCard.name}:${name}` : '',
@@ -3062,8 +3212,8 @@
       settings.imageGeneration.autoContactArt
     ) {
       window.setTimeout(async () => {
-        await runCoordinator(root, 'contact-art', { contactId: savedId, artKind: 'avatar' });
-        await runCoordinator(root, 'contact-art', { contactId: savedId, artKind: 'background' });
+        await generateContactArt(root, savedId, 'avatar');
+        await generateContactArt(root, savedId, 'background');
       }, 80);
     }
   }
@@ -3090,6 +3240,7 @@
         avatar: request.avatar || '',
         background: '',
         backgroundStyle: ['aurora', 'ocean', 'dusk', 'forest'][state.contacts.length % 4],
+        artStatus: { avatar: '', background: '' },
         needsIdentityArt: !request.avatar,
         sourceCharacterId: state.linkedCard
           ? `${state.linkedCard.sourceId || state.linkedCard.name}:${request.name}`
@@ -3130,7 +3281,7 @@
       settings.imageGeneration.enabled &&
       settings.imageGeneration.autoContactArt
     ) {
-      window.setTimeout(() => runCoordinator(root, 'contact-art', { contactId: contact.id, artKind: 'avatar' }), 80);
+      window.setTimeout(() => generateContactArt(root, contact.id, 'avatar'), 80);
     }
   }
 
@@ -3535,6 +3686,7 @@ ${imageBook}
   "groups": [{"name":"群名","type":"system或observer","memberIds":["角色ID"],"evidenceQuote":"从 recentStory 原样复制、能证明建群或群聊存在的短句"}],
   "friendRequests": [{"name":"角色真实姓名","reason":"角色展示给 user 的申请理由","signature":"可选的个性签名","publicId":"可选的公开ID","evidenceQuote":"从 recentStory 原样复制、能证明双方已经相识的短句"}],
   "profileUpdates": [{"contactId":"角色ID","publicId":"极低频修改","signature":"可选","avatarGalleryId":null,"backgroundGalleryId":null}],
+  "imageJobs": [{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"完整生图提示词"}],
   "summary": null
 }
 
@@ -3551,10 +3703,11 @@ ${imageBook}
 7. groups 只能使用已经存在于 contacts 中的 memberIds，并且正文必须明确发生了建群、拉群或存在该群聊；不能因为卡面是多人卡就创建同名群聊。
 
 没有合理行动时数组必须为空。不得让不存在的角色行动。不得把解释性文字写在 JSON 外面。
-如果生图总开关已开启且确实需要图片，可以在 JSON 后额外输出一个或多个完整标签：
+contact-art 任务必须在 imageJobs 中返回且只返回一个任务，authorId 必须是指定联系人，destination 必须与请求的头像或背景一致；不要等待下一轮正文。
+如果生图总开关已开启且确实需要图片，优先填写 JSON 的 imageJobs；也兼容在 JSON 后额外输出完整标签：
 [IMAGE]{"authorId":"角色ID","destination":"gallery或dynamic或avatar或background","prompt":"生图提示词"}[/IMAGE]
 
-这是不可省略的传输协议：提示词只有被完整的 [IMAGE] 与 [/IMAGE] 包裹时，系统才会送往生图模块。标签不完整、prompt 为空或没有标签时绝不能触发生图。`;
+普通剧情任务没有 imageJobs 且没有完整标签时不得触发生图；contact-art 是用户明确发起的任务，即使主 AI 漏掉 imageJobs，系统也会使用角色资料生成保底提示词。`;
   }
 
   function coordinatorUserPayload(purpose, extra = {}) {
@@ -3815,7 +3968,10 @@ ${imageBook}
       friendRequests: Array.isArray(data.friendRequests) ? data.friendRequests : [],
       profileUpdates: Array.isArray(data.profileUpdates) ? data.profileUpdates : [],
       summary: typeof data.summary === 'string' ? data.summary : null,
-      imageJobs: jobs,
+      imageJobs: [
+        ...(Array.isArray(data.imageJobs) ? data.imageJobs : []),
+        ...jobs,
+      ],
     };
   }
 
@@ -3906,7 +4062,7 @@ ${imageBook}
     const name = String(request?.name || '').trim();
     if (!name || !storyEvidenceIsValid(request.evidenceQuote)) return false;
     if (
-      /^(世界观|角色速览|速览|设定|规则|系统|MVU|变量|输出格式|初始化|星露谷物语)$/i.test(
+      /^(世界观|角色速览|速览|设定|规则|系统|MVU|变量|输出格式|初始化)$/i.test(
         name,
       )
     ) {
@@ -3955,7 +4111,12 @@ ${imageBook}
         stickerCandidate && (!stickerCandidate.ownerId || stickerCandidate.ownerId === contact?.id)
           ? stickerCandidate
           : null;
-      if (!group || !contact || (!String(message.text || '').trim() && !sticker)) continue;
+      if (
+        !group ||
+        !contact ||
+        !(group.memberIds || []).includes(contact.id) ||
+        (!String(message.text || '').trim() && !sticker)
+      ) continue;
       const text = applyRegexRules(message.text);
       state.threads[group.id] ||= { messages: [] };
       state.threads[group.id].messages.push({
@@ -3969,6 +4130,7 @@ ${imageBook}
       });
       addPendingEvent({
         type: 'group-message',
+        channel: 'group',
         actorId: contact.id,
         actorName: contact.name,
         target: group.name,
@@ -4082,8 +4244,14 @@ ${imageBook}
       if (!contact) continue;
       const avatar = state.gallery.find((item) => item.id === update.avatarGalleryId && item.url);
       const background = state.gallery.find((item) => item.id === update.backgroundGalleryId && item.url);
-      if (avatar) contact.avatar = avatar.url;
-      if (background) contact.background = background.url;
+      if (avatar) {
+        contact.avatar = avatar.url;
+        setContactArtStatus(contact, 'avatar', '');
+      }
+      if (background) {
+        contact.background = background.url;
+        setContactArtStatus(contact, 'background', '');
+      }
       if (String(update.publicId || '').trim() && update.publicId !== contact.publicId) {
         contact.publicId = String(update.publicId).trim().slice(0, 60);
         addPendingEvent({
@@ -4107,23 +4275,66 @@ ${imageBook}
       }
     }
 
-    for (const job of result.imageJobs) {
-      await processImageJob(job);
+    const imageJobs = options.purpose === 'contact-art'
+      ? (result.imageJobs || []).slice(0, 1).map((job) => ({
+          ...job,
+          authorId: options.contactId,
+          destination: options.artKind === 'background' ? 'background' : 'avatar',
+        }))
+      : result.imageJobs || [];
+    let imageFailure = false;
+    for (let index = 0; index < imageJobs.length; index += 1) {
+      const imageItem = await processImageJob(imageJobs[index], {
+        placeholderId: index === 0 ? options.imagePlaceholderId : '',
+      });
+      if (imageItem?.status === 'error') imageFailure = true;
     }
 
     state.runtime.lastRunAt = new Date().toISOString();
-    state.runtime.lastError = '';
+    if (!imageFailure) state.runtime.lastError = '';
     if (options.purpose === 'story') state.deferredForPhone = [];
     saveChatState();
   }
 
-  async function processImageJob(job) {
+  function setContactArtStatus(contact, destination, status) {
+    if (!contact || !['avatar', 'background'].includes(destination)) return;
+    contact.artStatus ||= { avatar: '', background: '' };
+    contact.artStatus[destination] = status;
+  }
+
+  function createImagePlaceholder(job, status = 'prompting') {
+    const state = getChatState();
+    if (!galleryCapacity(state)) return null;
+    const destination = ['dynamic', 'avatar', 'background'].includes(job.destination)
+      ? job.destination
+      : 'gallery';
+    const item = {
+      id: makeId('image'),
+      authorId: job.authorId || '',
+      prompt: String(job.prompt || '').trim(),
+      destination,
+      url: '',
+      time: nowLabel(),
+      status,
+      error: '',
+      source: 'ai',
+    };
+    state.gallery.unshift(item);
+    setContactArtStatus(contactById(item.authorId), destination, status);
+    saveChatState();
+    return item;
+  }
+
+  async function processImageJob(job, options = {}) {
     const state = getChatState();
     const settings = getGlobalSettings();
     const imageSettings = settings.imageApi;
     const prompt = String(job.prompt || '').trim();
     if (!prompt) return;
-    if (!galleryCapacity(state)) {
+    let galleryItem = options.placeholderId
+      ? state.gallery.find((item) => item.id === options.placeholderId)
+      : null;
+    if (!galleryItem && !galleryCapacity(state)) {
       state.runtime.lastError = `相册已达到 ${MAX_GALLERY_ITEMS} 个项目，请先整理后再生成图片。`;
       saveChatState();
       return;
@@ -4132,17 +4343,19 @@ ${imageBook}
       ? job.destination
       : 'gallery';
 
-    const galleryItem = {
-      id: makeId('image'),
-      authorId: job.authorId || '',
-      prompt,
-      destination,
-      url: '',
-      time: nowLabel(),
-      status: settings.imageGeneration.enabled ? 'generating' : 'waiting',
-      source: 'ai',
-    };
-    state.gallery.unshift(galleryItem);
+    if (!galleryItem) {
+      galleryItem = createImagePlaceholder(job, settings.imageGeneration.enabled ? 'generating' : 'waiting');
+    } else {
+      Object.assign(galleryItem, {
+        authorId: job.authorId || galleryItem.authorId || '',
+        prompt,
+        destination,
+        status: settings.imageGeneration.enabled ? 'generating' : 'waiting',
+        error: '',
+      });
+      setContactArtStatus(contactById(galleryItem.authorId), destination, galleryItem.status);
+    }
+    if (!galleryItem) return;
     let dynamicMedia = null;
     if (destination === 'dynamic') {
       dynamicMedia = { url: '', prompt, status: galleryItem.status };
@@ -4159,35 +4372,43 @@ ${imageBook}
     }
     saveChatState();
 
-    if (!settings.imageGeneration.enabled) return;
+    if (!settings.imageGeneration.enabled) return galleryItem;
 
     try {
-      const url = await generateImageWithProvider(imageSettings, prompt);
+      const generatedUrl = await generateImageWithProvider(imageSettings, prompt);
 
-      if (!url) throw new Error('生图接口没有返回图片地址或图片数据。');
-      if (url.startsWith('data:') && url.length > MAX_MEDIA_DATA_URL_LENGTH * 1.5) {
-        throw new Error('生成图片体积过大，未写入聊天记录；请降低生图尺寸后重试。');
+      if (!generatedUrl) throw new Error('生图接口没有返回图片地址或图片数据。');
+      if (!isEmbeddedImage(generatedUrl) && !/^(?:https?:|blob:|\/)/i.test(String(generatedUrl))) {
+        throw new Error(`生图接口没有返回可用图片：${String(generatedUrl).slice(0, 120)}`);
       }
+      const url = await persistImageUrl(generatedUrl, `${destination}_${galleryItem.authorId || 'shared'}`);
       galleryItem.url = url;
       galleryItem.status = 'ready';
+      galleryItem.error = '';
       if (dynamicMedia) Object.assign(dynamicMedia, { url, status: 'ready' });
       const contact = contactById(galleryItem.authorId);
       if (contact && destination === 'avatar') contact.avatar = url;
       if (contact && destination === 'background') contact.background = url;
-      if (contact && ['avatar', 'background'].includes(destination)) contact.needsIdentityArt = false;
+      if (contact && ['avatar', 'background'].includes(destination)) {
+        contact.needsIdentityArt = false;
+        setContactArtStatus(contact, destination, '');
+      }
       addPendingEvent({
         type: 'image',
         actorId: galleryItem.authorId,
-        actorName: contactById(galleryItem.authorId)?.name || getGlobalSettings().profile.name,
+        actorName: contactById(galleryItem.authorId)?.name || profileDisplayName(),
         text: '相册新增了一张照片',
       });
     } catch (error) {
-      galleryItem.status = 'waiting';
-      if (dynamicMedia) dynamicMedia.status = 'waiting';
+      galleryItem.status = 'error';
+      galleryItem.error = error.message;
+      if (dynamicMedia) Object.assign(dynamicMedia, { status: 'error', error: error.message });
+      setContactArtStatus(contactById(galleryItem.authorId), destination, 'error');
       state.runtime.lastError = error.message;
       console.error(`[${MODULE_ID}] 生图失败。`, error);
     }
     saveChatState();
+    return galleryItem;
   }
 
   function parseImageSize(value, fallback = [1024, 1024]) {
@@ -4240,6 +4461,7 @@ ${imageBook}
 
   async function generateImageWithProvider(imageSettings, prompt) {
     const transport = imageSettings.transport === 'custom' ? 'openai' : imageSettings.transport;
+    const timeoutMs = Math.min(180, Math.max(10, Number(imageSettings.timeoutSeconds) || 20)) * 1000;
     if (transport === 'builtin') {
       const execute = getContext()?.executeSlashCommandsWithOptions;
       if (!execute) throw new Error('没有检测到酒馆内置生图命令。');
@@ -4266,17 +4488,30 @@ ${imageBook}
           .replaceAll('{{model}}', escapedModel),
       );
       const base = String(imageSettings.url).replace(/\/+$/, '');
-      const queued = await fetch(`${base}/prompt`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: workflow, client_id: makeId('tp') }),
-      });
+      const deadline = Date.now() + timeoutMs;
+      const remaining = () => Math.max(1, deadline - Date.now());
+      const queued = await fetchWithTimeout(
+        `${base}/prompt`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ prompt: workflow, client_id: makeId('tp') }),
+        },
+        remaining(),
+        'ComfyUI',
+      );
       if (!queued.ok) throw new Error(`ComfyUI 提交失败：${queued.status}`);
       const promptId = (await queued.json()).prompt_id;
       if (!promptId) throw new Error('ComfyUI 没有返回 prompt_id。');
-      for (let attempt = 0; attempt < 80; attempt += 1) {
-        await new Promise((resolve) => window.setTimeout(resolve, 750));
-        const historyResponse = await fetch(`${base}/history/${encodeURIComponent(promptId)}`);
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, Math.min(750, remaining())));
+        if (Date.now() >= deadline) break;
+        const historyResponse = await fetchWithTimeout(
+          `${base}/history/${encodeURIComponent(promptId)}`,
+          {},
+          Math.min(5000, remaining()),
+          'ComfyUI',
+        );
         if (!historyResponse.ok) continue;
         const history = await historyResponse.json();
         const outputs = history?.[promptId]?.outputs || {};
@@ -4287,18 +4522,23 @@ ${imageBook}
           subfolder: image.subfolder || '',
           type: image.type || 'output',
         });
-        const blob = await fetch(`${base}/view?${params}`).then((response) => response.blob());
+        const imageResponse = await fetchWithTimeout(
+          `${base}/view?${params}`,
+          {},
+          remaining(),
+          'ComfyUI',
+        );
+        if (!imageResponse.ok) throw new Error(`ComfyUI 图片读取失败：${imageResponse.status}`);
+        const blob = await imageResponse.blob();
         return blobToDataUrl(blob);
       }
-      throw new Error('ComfyUI 在 60 秒内没有完成图片。');
+      throw new Error(timeoutMessage('ComfyUI', timeoutMs));
     }
 
     const key = getSessionSecret(imageSecretKind(imageSettings.transport));
     if (!imageSettings.url || !imageSettings.model || !key) {
       throw new Error('当前生图接口的地址、模型和本次会话密钥都必须填写。');
     }
-    const timeoutMs = Math.min(180, Math.max(10, Number(imageSettings.timeoutSeconds) || 20)) * 1000;
-
     if (transport === 'banana') {
       const base = String(imageSettings.url).replace(/\/+$/, '');
       const response = await fetchWithTimeout(
@@ -4447,9 +4687,10 @@ ${imageBook}
           id: makeId('event'),
           createdAt: new Date().toISOString(),
           type: 'message',
+          channel: 'private',
           direction: 'outgoing',
           actorId: 'user',
-          actorName: profile.name,
+          actorName: profileDisplayName(profile),
           target: contact?.name || '联系人',
           text: item.text,
         };
@@ -4459,9 +4700,10 @@ ${imageBook}
           id: makeId('event'),
           createdAt: new Date().toISOString(),
           type: 'group-message',
+          channel: 'group',
           direction: 'outgoing',
           actorId: 'user',
-          actorName: profile.name,
+          actorName: profileDisplayName(profile),
           target: groupById(item.groupId)?.name || '群聊',
           text: item.text,
         };
@@ -4471,9 +4713,10 @@ ${imageBook}
           id: makeId('event'),
           createdAt: new Date().toISOString(),
           type: 'recall',
+          channel: item.groupId ? 'group' : 'private',
           direction: 'outgoing',
           actorId: 'user',
-          actorName: profile.name,
+          actorName: profileDisplayName(profile),
           target: groupById(item.groupId)?.name || contactById(item.contactId)?.name || '会话',
           text: '撤回了一条消息',
         };
@@ -4484,9 +4727,10 @@ ${imageBook}
           id: makeId('event'),
           createdAt: new Date().toISOString(),
           type: 'like',
+          channel: 'dynamic',
           direction: 'outgoing',
           actorId: 'user',
-          actorName: profile.name,
+          actorName: profileDisplayName(profile),
           target: feed?.text?.slice(0, 60) || '一条动态',
           text: item.liked ? '点赞' : '取消点赞',
         };
@@ -4497,9 +4741,10 @@ ${imageBook}
           id: makeId('event'),
           createdAt: new Date().toISOString(),
           type: 'comment',
+          channel: 'dynamic',
           direction: 'outgoing',
           actorId: 'user',
-          actorName: profile.name,
+          actorName: profileDisplayName(profile),
           target: feed?.text?.slice(0, 60) || '一条动态',
           text: item.text,
         };
@@ -4508,9 +4753,10 @@ ${imageBook}
         id: makeId('event'),
         createdAt: new Date().toISOString(),
         type: 'post',
+        channel: 'dynamic',
         direction: 'outgoing',
         actorId: 'user',
-        actorName: profile.name,
+        actorName: profileDisplayName(profile),
         text: item.text,
       };
     });
@@ -4646,37 +4892,95 @@ ${imageBook}
       .join('\n');
   }
 
+  const PHONE_EVENT_SECTIONS = [
+    { key: 'private', label: '私信' },
+    { key: 'group', label: '群聊' },
+    { key: 'dynamic', label: '动态' },
+    { key: 'other', label: '其他互动' },
+  ];
+
+  function phoneEventSectionKey(event) {
+    if (['private', 'group', 'dynamic'].includes(event?.channel)) return event.channel;
+    if (['group-message', 'group-created'].includes(event?.type)) return 'group';
+    if (event?.type === 'recall') {
+      return getChatState().groups.some((group) => group.name === event.target) ? 'group' : 'private';
+    }
+    if (['post', 'comment', 'like', 'image'].includes(event?.type)) return 'dynamic';
+    if (event?.type === 'message') return 'private';
+    return 'other';
+  }
+
+  function groupedPhoneEvents(events) {
+    return PHONE_EVENT_SECTIONS.map((section) => ({
+      ...section,
+      events: (events || []).filter((event) => phoneEventSectionKey(event) === section.key),
+    })).filter((section) => section.events.length);
+  }
+
+  function groupedPendingEventsText(events) {
+    return groupedPhoneEvents(events)
+      .map((section) => `【${section.label}】\n${pendingEventsText(section.events)}`)
+      .join('\n\n');
+  }
+
+  function phoneAttachmentPrompt(attachment) {
+    const profile = attachment?.profile || { name: '{{user}}', id: '', signature: '' };
+    const events = attachment?.events || [];
+    const profileLines = [`名字：${profile.name || '{{user}}'}`];
+    if (profile.id) profileLines.push(`ID：${profile.id}`);
+    if (profile.signature) profileLines.push(`个性签名：${profile.signature}`);
+    return `<phone_profile>\n这是 user 在小手机通讯中公开设置的个人资料，角色可以正常读取：\n${profileLines.join(
+      '\n',
+    )}\n</phone_profile>${
+      events.length
+        ? `\n<phone_context>\n以下是 user 本轮发送正文前发生的小手机内容。请将其视为已经发生的线上事件，并保持角色认知边界：\n${groupedPendingEventsText(
+            events,
+          )}\n</phone_context>`
+        : ''
+    }`;
+  }
+
+  function setPhonePromptFromAttachment(attachment) {
+    if (!attachment) return false;
+    getContext()?.setExtensionPrompt?.(PROMPT_KEY, phoneAttachmentPrompt(attachment), 1, 0, false, 0);
+    return true;
+  }
+
+  function findAttachedPhonePacket(messageId) {
+    const chat = getContext()?.chat || [];
+    let start = Number.isFinite(Number(messageId)) ? Number(messageId) : chat.length - 1;
+    start = Math.min(chat.length - 1, Math.max(0, start));
+    for (let index = start; index >= 0; index -= 1) {
+      const message = chat[index];
+      if (message?.is_user && message.extra?.tavern_pocket) {
+        return { messageId: index, attachment: message.extra.tavern_pocket };
+      }
+    }
+    return null;
+  }
+
+  function restoreAttachedPhonePrompt(messageId) {
+    const packet = findAttachedPhonePacket(messageId);
+    return packet ? setPhonePromptFromAttachment(packet.attachment) : false;
+  }
+
   async function attachPendingEventsToUserMessage(messageId) {
     const context = getContext();
     const state = getChatState();
     if (!context || !context.chat?.[messageId]) return;
 
     const events = clone(state.pendingEvents);
-    const packetText = pendingEventsText(events);
     const profile = clone(getGlobalSettings().profile);
     const message = context.chat[messageId];
     message.extra ||= {};
     message.extra.tavern_pocket = {
-      version: 4,
+      version: 5,
       attachedAt: new Date().toISOString(),
       profile,
       events,
     };
 
-    context.setExtensionPrompt?.(
-      PROMPT_KEY,
-      `<phone_profile>\n这是 user 在小手机通讯中公开设置的个人资料，角色可以正常读取：\n名字：${
-        profile.name
-      }\nID：${profile.id}\n个性签名：${profile.signature || '未填写'}\n</phone_profile>${
-        events.length
-          ? `\n<phone_context>\n以下是 user 本轮发送正文前发生的小手机内容。请将其视为已经发生的线上事件，并保持角色认知边界：\n${packetText}\n</phone_context>`
-          : ''
-      }`,
-      1,
-      0,
-      false,
-      0,
-    );
+    setPhonePromptFromAttachment(message.extra.tavern_pocket);
 
     if (events.length) {
       state.pendingEvents = [];
@@ -5037,16 +5341,20 @@ ${imageBook}
           files[0],
           ['avatar', 'sticker'].includes(target.dataset.tpModalUpload) ? 640 : 1600,
         );
-        ui.modal.uploads[target.dataset.tpModalUpload] = dataUrl;
+        const savedUrl = await persistImageUrl(dataUrl, `modal_${target.dataset.tpModalUpload}`);
+        ui.modal.uploads[target.dataset.tpModalUpload] = savedUrl;
         const preview = root.querySelector(
           `[data-tp-upload-preview="${target.dataset.tpModalUpload}"]`,
         );
-        if (preview) preview.innerHTML = `<img src="${escapeAttribute(dataUrl)}" alt="上传预览" />`;
+        if (preview) preview.innerHTML = `<img src="${escapeAttribute(savedUrl)}" alt="上传预览" />`;
         showToast(root, '图片已读取，点击保存后生效');
         return;
       }
       if (target.hasAttribute('data-tp-wallpaper-upload')) {
-        getGlobalSettings().wallpaper = await readImageFile(files[0], 1800);
+        getGlobalSettings().wallpaper = await persistImageUrl(
+          await readImageFile(files[0], 1800),
+          'wallpaper',
+        );
         saveGlobalSettings();
         render(root);
         showToast(root, '自定义壁纸已应用');
@@ -5055,11 +5363,12 @@ ${imageBook}
       if (target.dataset.tpContactUpload) {
         const contact = contactById(target.dataset.tpContactId);
         if (!contact) return;
-        const dataUrl = await readImageFile(
-          files[0],
-          target.dataset.tpContactUpload === 'avatar' ? 640 : 1600,
+        const dataUrl = await readImageFile(files[0], target.dataset.tpContactUpload === 'avatar' ? 640 : 1600);
+        contact[target.dataset.tpContactUpload] = await persistImageUrl(
+          dataUrl,
+          `${contact.id}_${target.dataset.tpContactUpload}`,
         );
-        contact[target.dataset.tpContactUpload] = dataUrl;
+        setContactArtStatus(contact, target.dataset.tpContactUpload, '');
         contact.needsIdentityArt = false;
         saveChatState();
         render(root);
@@ -5075,12 +5384,13 @@ ${imageBook}
         }
         for (const file of files.slice(0, uploadCount)) {
           const dataUrl = await readImageFile(file, 1600);
+          const savedUrl = await persistImageUrl(dataUrl, `gallery_${authorId}`);
           getChatState().gallery.unshift({
             id: makeId('image'),
             authorId,
             prompt: file.name,
             destination: 'gallery',
-            url: dataUrl,
+            url: savedUrl,
             time: nowLabel(),
             status: 'ready',
             source: 'upload',
@@ -5123,25 +5433,67 @@ ${imageBook}
     }
   }
 
+  function contactArtFallbackPrompt(contact, artKind) {
+    const card = contact.characterCard || {};
+    const identity = [
+      card.focusDescription,
+      card.description,
+      card.personality,
+      card.scenario,
+    ]
+      .filter(Boolean)
+      .join('；')
+      .slice(0, 4000);
+    return artKind === 'background'
+      ? `${contact.name}的个人主页背景墙，画面只表现符合角色审美与生活环境的场景，不出现文字和水印。${identity}`
+      : `${contact.name}的社交头像，清晰面部或半身构图，外貌、服装和气质严格符合角色卡，不出现文字和水印。${identity}`;
+  }
+
   async function generateContactArt(root, contactId, artKind) {
     const contact = contactById(contactId);
     if (!contact) return;
     const settings = getGlobalSettings();
-    if (!settings.imageGeneration.enabled || (!settings.phoneApi.enabled && getContext())) {
-      await processImageJob({
-        authorId: contact.id,
-        destination: artKind === 'background' ? 'background' : 'avatar',
-        prompt:
-          artKind === 'background'
-            ? `${contact.name}会选择的个人主页背景墙；个性签名：${contact.signature || '未填写'}`
-            : `${contact.name}会选择的社交头像；个性签名：${contact.signature || '未填写'}`,
-      });
-      render(root);
-      showToast(root, '已保存图片描述占位；启用手机主 AI 和 AI 生图后可生成真实图片');
+    if (!settings.imageGeneration.enabled) {
+      showToast(root, '请先在“关于 → AI 生图”中开启生图总开关', 'error');
       return;
     }
-    const result = await runCoordinator(root, 'contact-art', { contactId, artKind });
-    if (result) showToast(root, artKind === 'background' ? '背景墙任务已创建' : '头像任务已创建');
+    const destination = artKind === 'background' ? 'background' : 'avatar';
+    const placeholder = createImagePlaceholder(
+      { authorId: contact.id, destination, prompt: '' },
+      settings.phoneApi.enabled ? 'prompting' : 'generating',
+    );
+    if (!placeholder) {
+      showToast(root, `相册已达到 ${MAX_GALLERY_ITEMS} 个项目，请先整理后再生成图片`, 'error');
+      return;
+    }
+    render(root);
+    let result = null;
+    if (settings.phoneApi.enabled) {
+      result = await runCoordinator(root, 'contact-art', {
+        contactId,
+        artKind,
+        imagePlaceholderId: placeholder.id,
+      });
+    }
+    const coordinatorCreatedImage = (result?.imageJobs || []).some((job) => String(job?.prompt || '').trim());
+    const placeholderAfterCoordinator = getChatState().gallery.find((entry) => entry.id === placeholder.id);
+    if (!coordinatorCreatedImage || placeholderAfterCoordinator?.status === 'prompting') {
+      await processImageJob(
+        {
+          authorId: contact.id,
+          destination,
+          prompt: contactArtFallbackPrompt(contact, artKind),
+        },
+        { placeholderId: placeholder.id },
+      );
+    }
+    render(root);
+    const item = getChatState().gallery.find((entry) => entry.id === placeholder.id);
+    if (item?.status === 'ready') {
+      showToast(root, artKind === 'background' ? '背景墙已生成并应用' : '头像已生成并应用');
+    } else {
+      showToast(root, item?.error || '生图失败，请检查生图接口设置', 'error');
+    }
   }
 
   async function chooseContactBackground(root, contactId) {
@@ -5167,9 +5519,10 @@ ${imageBook}
   function renderAttachedPhoneEvents(messageId) {
     const context = getContext();
     const attachment = context?.chat?.[messageId]?.extra?.tavern_pocket;
-    if (!attachment?.events?.length) return;
     const messageElement = document.querySelector(`.mes[mesid="${messageId}"]`);
-    if (!messageElement || messageElement.querySelector('.tp-inline-phone-events')) return;
+    if (!messageElement) return;
+    messageElement.querySelector('.tp-inline-phone-events')?.remove();
+    if (!attachment?.events?.length) return;
     const target = messageElement.querySelector('.mes_text') || messageElement;
     const wrapper = document.createElement(isPhoneFoldEnabled() ? 'details' : 'div');
     wrapper.className = 'tp-inline-phone-events';
@@ -5177,16 +5530,35 @@ ${imageBook}
       const summary = document.createElement('summary');
       summary.textContent = `📱 本轮手机内容（${attachment.events.length}）`;
       wrapper.append(summary);
+    } else {
+      const title = document.createElement('div');
+      title.className = 'tp-inline-phone-events__title';
+      title.textContent = `📱 本轮手机内容（${attachment.events.length}）`;
+      wrapper.append(title);
     }
     const list = document.createElement('div');
     list.className = 'tp-inline-phone-events__list';
-    for (const event of attachment.events) {
-      const item = document.createElement('p');
-      item.textContent = pendingEventsText([event]);
-      list.append(item);
+    for (const section of groupedPhoneEvents(attachment.events)) {
+      const group = document.createElement('section');
+      group.className = `tp-inline-phone-events__group tp-inline-phone-events__group--${section.key}`;
+      const heading = document.createElement('h4');
+      heading.textContent = `${section.label}（${section.events.length}）`;
+      group.append(heading);
+      for (const event of section.events) {
+        const item = document.createElement('p');
+        item.textContent = pendingEventsText([event]);
+        group.append(item);
+      }
+      list.append(group);
     }
     wrapper.append(list);
     target.append(wrapper);
+  }
+
+  function renderAllAttachedPhoneEvents() {
+    for (let index = 0; index < (getContext()?.chat?.length || 0); index += 1) {
+      renderAttachedPhoneEvents(index);
+    }
   }
 
   function storyEventKey(messageId) {
@@ -5226,14 +5598,29 @@ ${imageBook}
     );
     bind(context.eventTypes.MESSAGE_SENT, (messageId) => attachPendingEventsToUserMessage(messageId));
     bind(context.eventTypes.USER_MESSAGE_RENDERED, (messageId) => renderAttachedPhoneEvents(messageId));
-    bind(context.eventTypes.GENERATION_ENDED, clearPendingPrompt);
+    bind(context.eventTypes.MESSAGE_EDITED, (messageId) => {
+      if (getContext()?.chat?.[messageId]?.is_user) restoreAttachedPhonePrompt(messageId);
+      window.setTimeout(() => renderAttachedPhoneEvents(messageId), 0);
+    });
+    bind(context.eventTypes.MESSAGE_UPDATED, (messageId) => {
+      if (getContext()?.chat?.[messageId]?.is_user) restoreAttachedPhonePrompt(messageId);
+      window.setTimeout(() => renderAttachedPhoneEvents(messageId), 0);
+    });
+    bind(context.eventTypes.MESSAGE_SWIPED, (messageId) => {
+      restoreAttachedPhonePrompt(Number(messageId) - 1);
+      window.setTimeout(renderAllAttachedPhoneEvents, 0);
+    });
+    bind(context.eventTypes.MESSAGE_DELETED, () => window.setTimeout(renderAllAttachedPhoneEvents, 0));
+    bind(context.eventTypes.GENERATION_ENDED, () => {
+      clearPendingPrompt();
+      window.setTimeout(renderAllAttachedPhoneEvents, 0);
+    });
     bind(context.eventTypes.CHAT_CHANGED, () => {
+      clearPendingPrompt();
       ui.activeContactId = null;
       ui.commTab = 'messages';
       render(root);
-      window.setTimeout(() => {
-        for (let i = 0; i < (getContext()?.chat?.length || 0); i += 1) renderAttachedPhoneEvents(i);
-      }, 100);
+      window.setTimeout(renderAllAttachedPhoneEvents, 100);
     });
   }
 
@@ -5566,6 +5953,9 @@ ${imageBook}
       for (const contact of state.contacts) {
         if (item.url && contact.avatar === item.url) contact.avatar = '';
         if (item.url && contact.background === item.url) contact.background = '';
+        if (contact.id === item.authorId && ['avatar', 'background'].includes(item.destination)) {
+          setContactArtStatus(contact, item.destination, '');
+        }
       }
       saveChatState();
       render(root);
@@ -5666,11 +6056,11 @@ ${imageBook}
     }
     if (action === 'test-image-tag') {
       const parsed = extractImageJobs(
-        '普通文本 [IMAGE]{"authorId":"shen-yan","destination":"gallery","prompt":"night city portrait"}[/IMAGE]',
+        '普通文本 [IMAGE]{"authorId":"contact-id","destination":"gallery","prompt":"night city portrait"}[/IMAGE]',
       );
       return showToast(
         root,
-        parsed.jobs.length === 1 ? 'IMAGE 标签解析正常，不会在没有标签时触发生图' : 'IMAGE 标签解析失败',
+        parsed.jobs.length === 1 ? 'IMAGE 兼容标签解析正常' : 'IMAGE 标签解析失败',
         parsed.jobs.length === 1 ? 'success' : 'error',
       );
     }
@@ -5711,9 +6101,8 @@ ${imageBook}
     document.addEventListener('keydown', documentKeydownHandler);
 
     clockTimer = window.setInterval(() => updateClock(root), 30_000);
-    window.setTimeout(() => {
-      for (let i = 0; i < (getContext()?.chat?.length || 0); i += 1) renderAttachedPhoneEvents(i);
-    }, 200);
+    window.setTimeout(renderAllAttachedPhoneEvents, 200);
+    window.setTimeout(() => migrateEmbeddedMedia(root), 260);
     console.info(`[${MODULE_ID}] 酒馆小手机 ${VERSION} 已加载。`);
   }
 
